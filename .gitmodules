@@ -1,0 +1,3 @@
+[submodule "lfs-example"]
+	path = lfs-example
+	url = https://github.com/casten/lfs-example.git
