@@ -22,6 +22,15 @@ class Config:
             raise AgentError(f"missing setting: git config lfsagent.{name}")
         return value
 
+    def flag(self, name):
+        """A boolean setting, false when unset. Git decides what counts as true."""
+        result = run(["git", "config", "--type=bool", "--get", f"lfsagent.{name}"])
+        if result.returncode == 1:  # not set
+            return False
+        if result.returncode != 0:
+            raise AgentError(f"git config lfsagent.{name} must be true or false")
+        return result.stdout.strip() == b"true"
+
 
 def verify(path, oid, where):
     if sha256_file(path) != oid:
@@ -70,12 +79,18 @@ def download(store, upstream, oid, size, workdir):
     return path
 
 
-def upload(store, upstream, mode, oid, size, path):
+def upload(store, upstream, mode, oid, size, path, cache_optional=False):
     verify(path, oid, "the local repository")
     if mode == "both":
         upstream.upload(oid, size, path)
-    if not store.exists(oid):
-        store.put(oid, path)
+    try:
+        if not store.exists(oid):
+            store.put(oid, path)
+    except (AgentError, OSError, ValueError) as error:
+        # In "storage" mode the cache holds the only copy, so it is never optional there.
+        if not (cache_optional and mode == "both"):
+            raise
+        log(f"could not cache {oid[:12]} in storage: {error}")
 
 
 def serve(lines, output):
@@ -84,6 +99,7 @@ def serve(lines, output):
         output.flush()
 
     store = upstream = mode = workdir = None
+    cache_optional = False
     for line in lines:
         message = json.loads(line)
         event = message.get("event")
@@ -95,6 +111,7 @@ def serve(lines, output):
                 mode = config.get("uploadMode", "both")
                 if mode not in ("both", "storage"):
                     raise AgentError("lfsagent.uploadMode must be 'both' or 'storage'")
+                cache_optional = config.flag("cacheOptional")
                 upstream = GitHubLFS(message.get("remote") or "origin")
                 workdir = temp_dir()
                 send({})
@@ -110,7 +127,7 @@ def serve(lines, output):
                 if event == "download":
                     reply["path"] = download(store, upstream, oid, size, workdir)
                 else:
-                    upload(store, upstream, mode, oid, size, message["path"])
+                    upload(store, upstream, mode, oid, size, message["path"], cache_optional)
                 send({"event": "progress", "oid": oid, "bytesSoFar": size, "bytesSinceLast": size})
             except Exception as error:  # one bad object must not kill the whole transfer
                 log(f"{event} of {str(oid)[:12]} failed: {error}")

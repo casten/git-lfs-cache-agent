@@ -59,6 +59,38 @@ def url_setting(name, url, *options):
     return result.stdout.decode().rstrip("\n") if result.returncode == 0 else None
 
 
+def extra_headers(url):
+    """The headers that Git's `http.extraHeader` settings add for this URL.
+
+    As in git-lfs, the most specific `http.<url>.extraHeader` section wins over
+    `http.extraHeader`. CI checkout steps often pass their token this way.
+    """
+    names = run(["git", "config", "--null", "--name-only", "--get-regexp",
+                 r"^http\..+\.extraheader$"])
+    sections = list(dict.fromkeys(
+        name[len("http."):-len(".extraheader")]
+        for name in names.stdout.decode().split("\0") if name))
+    key = "http.extraheader"
+    if sections:
+        # Let Git do the URL matching: ask which section's marker applies to this URL.
+        markers = []
+        for index, section in enumerate(sections):
+            markers += ["-c", f"http.{section}.lfsagentmatch={index}"]
+        match = run(["git", *markers, "config", "--get-urlmatch", "http.lfsagentmatch", url])
+        if match.returncode == 0:
+            key = f"http.{sections[int(match.stdout)]}.extraheader"
+    result = run(["git", "config", "--null", "--get-all", key])
+    values = []
+    for value in result.stdout.decode().split("\0")[:-1]:
+        values = [*values, value] if value else []  # an empty value clears the list
+    headers = {}
+    for value in values:
+        name, colon, content = value.partition(":")
+        if colon and name.strip():
+            headers[name.strip().title()] = content.strip()
+    return headers
+
+
 def action_headers(action, base, auth):
     """Headers for an action URL. Our login is only ever sent back to the host it is for."""
     headers = dict(action.get("header", {}))
@@ -82,7 +114,9 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         check_url(newurl)
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
-            new.remove_header("Authorization")  # never send credentials to another host
+            # never send credentials to another host
+            for name in ["Authorization", *extra_headers(req.full_url)]:
+                new.remove_header(name.capitalize())  # urllib's spelling of header names
         return new
 
 
@@ -149,7 +183,10 @@ class GitHubLFS:
             base = url.rstrip("/")
             if not is_lfs:
                 base = base.removesuffix(".git") + ".git/info/lfs"
-            return base, self._basic_auth(base)
+            extra = extra_headers(check_url(base))
+            if "Authorization" in extra:  # as with Git, no credential helper is needed
+                return base, extra
+            return base, {**self._basic_auth(base), **extra}
         host, port, path = ssh_target(url)
         command = ["ssh", *(["-p", str(port)] if port else []), host,
                    "git-lfs-authenticate", path, operation]

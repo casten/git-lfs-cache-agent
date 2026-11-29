@@ -26,7 +26,8 @@ if [ "$1" = s3api ]; then
     exit 254
 fi
 map() { case $1 in s3://*) echo "$FAKE_ROOT/${1#s3://}" ;; *) echo "$1" ;; esac; }
-to=$(map "$4"); mkdir -p "$(dirname "$to")"; cp "$(map "$3")" "$to"
+to=$(map "$4"); mkdir -p "$(dirname "$to")"
+cp "$(map "$3")" "$to.$$" && mv "$to.$$" "$to"  # like S3, replace an object in one step
 '''
 
 FAKE_KUBECTL = r'''#!/bin/sh
@@ -163,6 +164,90 @@ class Transfers(Temp):
         self.assertNotIn("error", replies[3])
 
 
+class Unreachable:
+    def exists(self, oid):
+        raise AgentError("cache unreachable")
+
+
+class OptionalCache(Temp):
+    def test_a_cache_failure_fails_the_upload_by_default(self):
+        with self.assertRaises(AgentError):
+            agent.upload(Unreachable(), FakeUpstream(), "both", OID, len(DATA), self.source)
+
+    def test_an_optional_cache_failure_is_only_logged(self):
+        upstream = FakeUpstream()
+        with mock.patch.object(agent, "log") as log:
+            agent.upload(Unreachable(), upstream, "both", OID, len(DATA), self.source, True)
+        self.assertEqual(upstream.objects, {OID: DATA})
+        self.assertIn("cache unreachable", log.call_args[0][0])
+
+    def test_the_cache_is_never_optional_in_storage_mode(self):
+        with self.assertRaises(AgentError):
+            agent.upload(Unreachable(), FakeUpstream(), "storage", OID, len(DATA),
+                         self.source, True)
+
+    def test_the_setting_is_read_as_a_git_boolean(self):
+        config = os.path.join(self.dir, "config")
+        env = {"GIT_CONFIG_GLOBAL": config, "GIT_CONFIG_NOSYSTEM": "1", "GIT_DIR": self.dir}
+        with mock.patch.dict(os.environ, env):
+            self.assertFalse(agent.Config().flag("cacheOptional"))
+            for value, expected in (("true", True), ("yes", True), ("false", False)):
+                self.write("config", f"[lfsagent]\n\tcacheOptional = {value}\n".encode())
+                self.assertIs(agent.Config().flag("cacheOptional"), expected)
+            self.write("config", b"[lfsagent]\n\tcacheOptional = maybe\n")
+            with self.assertRaises(AgentError):
+                agent.Config().flag("cacheOptional")
+
+
+class ExtraHeaders(Temp):
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.path.join(self.dir, "config"),
+                                           "GIT_CONFIG_NOSYSTEM": "1", "GIT_DIR": self.dir})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def configure(self, text):
+        self.write("config", text.encode())
+
+    def test_only_matching_urls_get_the_header(self):
+        self.configure('[http "https://git.example/"]\n extraheader = AUTHORIZATION: basic abc\n')
+        self.assertEqual(github.extra_headers("https://git.example/o/r.git/info/lfs"),
+                         {"Authorization": "basic abc"})
+        self.assertEqual(github.extra_headers("https://storage.example/object"), {})
+
+    def test_most_specific_section_wins_and_empty_values_reset(self):
+        self.configure('[http]\n extraheader = X-All: 1\n'
+                       '[http "https://git.example/o/"]\n extraheader = X-Old: 1\n'
+                       ' extraheader =\n extraheader = X-Org: 2\n extraheader = X-More: 3\n'
+                       '[http "https://git.example/"]\n extraheader = X-Host: 4\n')
+        self.assertEqual(github.extra_headers("https://git.example/o/r"),
+                         {"X-Org": "2", "X-More": "3"})
+        self.assertEqual(github.extra_headers("https://git.example/p/r"), {"X-Host": "4"})
+        self.assertEqual(github.extra_headers("https://other.example/"), {"X-All": "1"})
+
+    def test_an_authorization_header_replaces_the_credential_helper(self):
+        self.configure('[http "https://git.example/"]\n extraheader = AUTHORIZATION: basic abc\n')
+        client = github.GitHubLFS("origin")
+        client.override = "https://git.example/o/r.git/info/lfs"
+        with mock.patch.object(client, "_basic_auth") as helper:
+            base, auth = client._endpoint("download")
+        helper.assert_not_called()
+        self.assertEqual(auth, {"Authorization": "basic abc"})
+        signed = {"href": "https://storage.example/object?signature=1"}
+        self.assertEqual(github.action_headers(signed, base, auth), {})
+
+    def test_headers_are_not_forwarded_to_another_host(self):
+        self.configure('[http "https://git.example/"]\n extraheader = X-Secret: abc\n')
+        request = github.urllib.request.Request(
+            "https://git.example/a", headers={"X-Secret": "abc", "Authorization": "basic abc"})
+        handler = github._Redirects()
+        away = handler.redirect_request(request, None, 302, "", {}, "https://other.example/b")
+        self.assertEqual(away.headers, {})
+        same = handler.redirect_request(request, None, 302, "", {}, "https://git.example/b")
+        self.assertEqual(len(same.headers), 2)
+
+
 class CommandBackends(Temp):
     def setUp(self):
         super().setUp()
@@ -198,6 +283,256 @@ class CommandBackends(Temp):
             store.put(OID, self.write("bad", b"damaged"))
         self.assertFalse(store.exists(OID))
         self.assertEqual(os.listdir(os.path.dirname(store._path(OID))), [])
+
+
+def together(*functions):
+    """Run functions in parallel threads and return what each one raised, or None."""
+    raised = [None] * len(functions)
+
+    def call(index, function):
+        try:
+            function()
+        except Exception as error:
+            raised[index] = error
+
+    threads = [threading.Thread(target=call, args=item) for item in enumerate(functions)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert not any(thread.is_alive() for thread in threads), "an upload hung"
+    return raised
+
+
+class BothMissing:
+    """A store whose two users both look, and find nothing, before either one writes."""
+
+    def __init__(self, store, barrier):
+        self.store, self.barrier, self.puts = store, barrier, 0
+
+    def exists(self, oid):
+        found = self.store.exists(oid)
+        self.barrier.wait(30)
+        return found
+
+    def put(self, oid, source):
+        self.puts += 1
+        self.store.put(oid, source)
+
+
+class SimultaneousUploads(CommandBackends):
+    """Two agents uploading the same file at once."""
+
+    # the inherited single-agent tests already run in CommandBackends
+    test_s3 = test_k8s = test_k8s_rejects_a_damaged_upload = None
+
+    def race(self, make_store):
+        barrier = threading.Barrier(2)
+        stores = [BothMissing(make_store(), barrier) for _ in range(2)]
+        upstream = FakeUpstream()
+        errors = together(*(lambda s=s: agent.upload(s, upstream, "both", OID, len(DATA),
+                                                     self.source) for s in stores))
+        self.assertEqual(errors, [None, None])
+        self.assertEqual([s.puts for s in stores], [1, 1])  # both really wrote
+        target = os.path.join(self.dir, "out")
+        stores[0].store.get(OID, target)
+        self.assertEqual(self.read(target), DATA)
+
+    def test_s3_both_write(self):
+        self.race(lambda: storage.S3(Settings(s3_bucket="bucket")))
+
+    def test_k8s_both_write(self):
+        self.race(self.kubernetes)
+        self.assertEqual(os.listdir(os.path.dirname(self.kubernetes()._path(OID))), [OID])
+
+    def writer(self, store):
+        """Start the script that stores an object, leaving its input open."""
+        script = []
+        done = subprocess.CompletedProcess([], 0, b"", b"")
+        with mock.patch.object(storage, "run",
+                               lambda command, **kwargs: script.extend(command) or done):
+            store.put(OID, self.source)
+        process = subprocess.Popen(script, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.kill)
+        return process
+
+    def feed(self, process, data):
+        process.stdin.write(data)
+        process.stdin.flush()
+
+    def finish(self, process, data):
+        self.feed(process, data)
+        process.stdin.close()
+        return process.wait(30)
+
+    def test_k8s_interleaved_writes_do_not_mix(self):
+        store, half = self.kubernetes(), len(DATA) // 2
+        first, second = self.writer(store), self.writer(store)
+        self.feed(first, DATA[:half])
+        self.feed(second, DATA[:half])
+        self.assertFalse(store.exists(OID))  # half-written objects are never visible
+        self.assertEqual(self.finish(second, DATA[half:]), 0)
+        self.assertEqual(self.finish(first, DATA[half:]), 0)
+        self.assertEqual(self.read(store._path(OID)), DATA)
+        self.assertEqual(os.listdir(os.path.dirname(store._path(OID))), [OID])
+
+    def test_k8s_a_failing_writer_does_not_harm_the_other(self):
+        for failing_last in (False, True):
+            store = storage.Kubernetes(Settings(k8s_namespace="ns",
+                                                k8s_path=f"{self.dir}/data{failing_last}"))
+            good, bad = self.writer(store), self.writer(store)
+            self.feed(good, DATA[:100])
+            self.feed(bad, DATA[:100])
+            if failing_last:
+                self.assertEqual(self.finish(good, DATA[100:]), 0)
+                self.assertNotEqual(self.finish(bad, b"cut short"), 0)
+            else:
+                self.assertNotEqual(self.finish(bad, b"cut short"), 0)
+                self.assertEqual(self.finish(good, DATA[100:]), 0)
+            self.assertEqual(self.read(store._path(OID)), DATA)
+            self.assertEqual(os.listdir(os.path.dirname(store._path(OID))), [OID])
+
+    def test_both_upload_to_the_git_server(self):
+        FakeLFS.objects.clear()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeLFS)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/lfs"
+        barrier, send = threading.Barrier(2), github._open
+
+        def both_asked_first(target, method="GET", headers=None, data=None):
+            if method == "PUT":
+                barrier.wait(30)  # both were told to upload before either one did
+            return send(target, method, headers, data)
+
+        with mock.patch.object(github, "git_config", return_value=url), \
+                mock.patch.object(github.GitHubLFS, "_basic_auth", return_value={}), \
+                mock.patch.object(github, "_open", both_asked_first):
+            clients = [github.GitHubLFS("origin") for _ in range(2)]
+            errors = together(*(lambda c=c: c.upload(OID, len(DATA), self.source)
+                                for c in clients))
+        self.assertEqual(errors, [None, None])
+        self.assertEqual(FakeLFS.objects, {OID: DATA})
+
+
+class SimultaneousDownloads(CommandBackends):
+    """Two agents downloading the same file at once."""
+
+    test_s3 = test_k8s = test_k8s_rejects_a_damaged_upload = None  # run in CommandBackends
+
+    def download_twice(self, stores, upstream):
+        """Both download into their own directory; returns what the agents logged."""
+        log = os.path.join(self.dir, "agent.log")
+        paths = {}
+
+        def one(number, store):
+            workdir = tempfile.mkdtemp(dir=self.dir)
+            paths[number] = agent.download(store, upstream, OID, len(DATA), workdir)
+
+        with mock.patch.object(util, "log_file", log), mock.patch("sys.stderr", io.StringIO()):
+            errors = together(*(lambda n=n, s=s: one(n, s) for n, s in enumerate(stores)))
+        self.assertEqual(errors, [None, None])
+        self.assertEqual([self.read(paths[0]), self.read(paths[1])], [DATA, DATA])
+        return self.read(log).decode() if os.path.exists(log) else ""
+
+    def both_miss(self, make_store):
+        barrier = threading.Barrier(2)
+        stores = [BothMissing(make_store(), barrier) for _ in range(2)]
+        upstream = FakeUpstream()
+        upstream.objects[OID] = DATA
+        self.assertEqual(self.download_twice(stores, upstream), "")  # caching did not fail
+        self.assertEqual([s.puts for s in stores], [1, 1])  # both fetched and cached it
+        target = os.path.join(self.dir, "out")
+        stores[0].store.get(OID, target)
+        self.assertEqual(self.read(target), DATA)
+
+    def both_hit(self, make_store):
+        make_store().put(OID, self.source)
+        # an empty upstream: a fall-back to it would fail
+        self.assertEqual(self.download_twice([make_store(), make_store()], FakeUpstream()), "")
+
+    def s3(self):
+        return storage.S3(Settings(s3_bucket="bucket"))
+
+    def test_s3_both_miss(self):
+        self.both_miss(self.s3)
+
+    def test_k8s_both_miss(self):
+        self.both_miss(self.kubernetes)
+
+    def test_s3_both_hit(self):
+        self.both_hit(self.s3)
+
+    def test_k8s_both_hit(self):
+        self.both_hit(self.kubernetes)
+
+
+class SameClone(CommandBackends):
+    """Two agent processes working in one clone, as with two pushes started from it."""
+
+    test_s3 = test_k8s = test_k8s_rejects_a_damaged_upload = None  # run in CommandBackends
+
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.dir, "repo")
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        for key, value in (("backend", "k8s"), ("k8s.namespace", "ns"),
+                           ("k8s.path", f"{self.dir}/data"), ("uploadMode", "storage")):
+            subprocess.run(["git", "-C", self.repo, "config", f"lfsagent.{key}", value], check=True)
+
+    def start(self, operation):
+        program = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "git-lfs-cache-agent")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        process = subprocess.Popen([program], cwd=self.repo, env=env, text=True,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.kill)
+        self.send(process, event="init", operation=operation, remote="origin")
+        self.assertEqual(json.loads(process.stdout.readline()), {})
+        return process
+
+    def send(self, process, **message):
+        process.stdin.write(json.dumps(message) + "\n")
+        process.stdin.flush()
+
+    def complete(self, process):
+        while True:
+            reply = json.loads(process.stdout.readline())
+            if reply["event"] == "complete":
+                self.assertNotIn("error", reply)
+                return reply
+
+    def end(self, process):
+        self.send(process, event="terminate")
+        process.stdin.close()
+        self.assertEqual(process.wait(30), 0)
+
+    def test_two_uploads(self):
+        first, second = self.start("upload"), self.start("upload")
+        for process in (first, second):  # both are working before either is read
+            self.send(process, event="upload", oid=OID, size=len(DATA), path=self.source)
+        for process in (first, second):
+            self.complete(process)
+            self.end(process)
+        self.assertEqual(self.read(f"{self.dir}/data/{object_key(OID)}"), DATA)
+
+    def test_one_agent_finishing_leaves_the_others_files(self):
+        storage.Kubernetes(Settings(k8s_namespace="ns",
+                                    k8s_path=f"{self.dir}/data")).put(OID, self.source)
+        first, second = self.start("download"), self.start("download")
+        self.send(first, event="download", oid=OID, size=len(DATA))
+        path = self.complete(first)["path"]
+        self.send(second, event="download", oid=OID, size=len(DATA))
+        other = self.complete(second)["path"]
+        self.assertNotEqual(path, other)
+        self.end(second)  # removes its temporary files while the first is still running
+        self.assertEqual(self.read(path), DATA)
+        self.assertFalse(os.path.exists(other))
+        self.end(first)
 
 
 class FakeLFS(BaseHTTPRequestHandler):

@@ -6,6 +6,10 @@ Suites (choose with --suites; the default is transfer):
                 through the cache-miss fallback; over HTTPS, or SSH with --ssh
   unit          the unit tests
   large         100 MB push and pull through each cache
+  concurrent    two uploads of the same file at once; adds one 1 MB object to GitHub LFS
+  concurrent-download
+                two downloads of the same file at once, cached and not cached
+  same-clone    two pushes running at once from one clone
   invalid       missing or wrong cache credentials
   expired       short-lived cache credentials, after they run out (about 17 minutes). This
                 creates, then removes, a service account and role in the test namespace and
@@ -46,11 +50,15 @@ from e2e_common import (BACKENDS, BRANCH_PREFIX, KEYS, OPTIONAL, REPO, RESULTS, 
                         ROOT, attempt, check, leftovers, redact, remote_ref, remove, save,
                         scenario, sh, ssh_url, use_keys, web_url)
 
-SUITES = ("unit", "transfer", "large", "invalid", "expired", "github", "storage-mode")
+SUITES = ("unit", "transfer", "large", "concurrent",
+          "concurrent-download", "same-clone", "invalid", "expired", "github", "storage-mode")
 DESCRIPTIONS = {
     "unit": "unit tests",
     "transfer": "push, cache pull, GitHub pull, cache-miss fallback",
     "large": "100 MB through the cache",
+    "concurrent": "two uploads of the same file at once",
+    "concurrent-download": "two downloads of the same file at once",
+    "same-clone": "two pushes at once from one clone",
     "invalid": "missing or wrong cache credentials",
     "expired": "cache credentials after they expire",
     "github": "GitHub login missing or rejected",
@@ -58,7 +66,7 @@ DESCRIPTIONS = {
 }
 CANNOT_VALIDATE = ["a credential that expires partway through a transfer",
                    "large files to or from GitHub (they would stay in its LFS storage)",
-                   "several machines or users at once"]
+                   "transfers from several machines or users at once"]
 
 
 def inspect_commands(record):
@@ -186,8 +194,9 @@ def summarize(run):
     else:
         lines += ["Nothing to clean up: test branches, cached test objects and temporary "
                   "credentials were removed.", ""]
-    lines += ["Objects pushed by the transfer suite stay in GitHub LFS storage; they cannot be "
-              "deleted one by one. Test servers and pods are left running.", ""]
+    lines += ["Objects that the transfer and concurrent suites send to GitHub stay in its LFS "
+              "storage; they cannot be deleted one by one. Test servers and pods are left "
+              "running.", ""]
     text = "\n".join(lines)
     path = os.path.join(RESULTS, f"{run['id']}.md")
     with open(path, "w", encoding="utf-8") as handle:
@@ -321,6 +330,15 @@ class Runner:
                 self.transfer()
             if "large" in suites:
                 self.per_backend("large", lambda r, d: checks.large(r, d, self.args.large_mb << 20))
+            if "concurrent" in suites:  # the GitHub part is the same for every backend: once
+                first = self.args.backends[0]
+                self.per_backend("concurrent", lambda r, d: checks.concurrent(
+                    r, d, r["backend"] == first))
+            if "concurrent-download" in suites:
+                self.per_backend("concurrent-download", lambda r, d: checks.concurrent_download(
+                    r, d, self.stamp))
+            if "same-clone" in suites:
+                self.per_backend("same-clone", checks.same_clone)
             if "invalid" in suites:
                 self.per_backend("invalid", checks.invalid)
             if "github" in suites:

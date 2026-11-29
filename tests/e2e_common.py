@@ -94,6 +94,8 @@ def configure(directory, record):
                      ("lfsagent.s3.bucket", record["minio_bucket"])]
     if backend == "k8s":
         settings.append(("lfsagent.k8s.context", record["context"]))
+    if record.get("override"):  # for example a cache location used by one test only
+        settings.append(tuple(record["override"]))
     for key, value in settings:
         sh("git", "config", key, value, cwd=directory)
 

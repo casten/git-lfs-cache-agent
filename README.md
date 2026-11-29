@@ -1,85 +1,284 @@
 # git-lfs-cache-agent
 
-A `git-lfs` custom transfer agent that keeps LFS objects in your own storage, in front of
-GitHub's LFS storage.
+A `git-lfs` custom transfer agent that keeps LFS objects in storage you control, in front of
+your Git server's LFS storage.
 
-- **Download:** read from storage; if the object is missing, fetch it from GitHub, verify
-  it and save a copy to storage.
-- **Upload:** by default, send to GitHub and storage. With
-  `git config lfsagent.uploadMode storage`, send to storage only, which GitHub rejects
-  (see [Limitations](#limitations)).
+## Contents
 
-Objects are stored as `ab/cd/<sha256>`.
+1. [Purpose and benefits](#purpose-and-benefits)
+2. [Supported Git providers and storage backends](#supported-git-providers-and-storage-backends)
+3. [How it works](#how-it-works)
+   - [Overview](#overview)
+   - [Download](#download)
+   - [Upload](#upload)
+4. [Installation and configuration](#installation-and-configuration)
+   - [Requirements](#requirements)
+   - [Install](#install)
+   - [Prepare a backend](#prepare-a-backend)
+   - [Configure a clone](#configure-a-clone)
+   - [Example config files](#example-config-files)
+   - [Settings](#settings)
+   - [Troubleshooting](#troubleshooting)
+   - [Uninstall](#uninstall)
+5. [Testing](#testing)
+   - [Unit tests](#unit-tests)
+   - [End-to-end tests](#end-to-end-tests)
+   - [Adapting the tests to your systems](#adapting-the-tests-to-your-systems)
+6. [Known issues and caveats](#known-issues-and-caveats)
 
-## Requirements
+## Purpose and benefits
 
-Python 3.11+, `git`, `git-lfs`, and the CLI for your backend, already configured:
+Git LFS normally sends every large file transfer to the LFS storage of your Git server. With
+this agent, a clone reads LFS objects from your own cache first and goes to the Git server
+only when the cache does not have them. Git history, LFS pointer files and the everyday
+`git` commands stay the same.
 
-| Backend       | CLI       | Where credentials live |
-|---------------|-----------|------------------------|
-| `artifactory` | `jf`      | `jf config add`        |
-| `s3`          | `aws`     | AWS profile or environment |
-| `k8s`         | `kubectl` | kubeconfig             |
+- **Offloads LFS download traffic from critical infrastructure** such as GitHub Enterprise
+  Server, Gitea, Forgejo and GitLab CE. A download served by the cache sends no LFS transfer
+  request to the Git server. This helps most where the same objects are fetched repeatedly,
+  for example by CI runners and teams sharing large assets. Uploads still go to the Git
+  server, as do the first download of an uncached object and all traffic from clones without
+  the agent. Only github.com has been tested so far
+  (see [support](#supported-git-providers-and-storage-backends)).
+- **Mirrors objects into Artifactory**, where your organization's access control, retention
+  and auditing for that repository apply to them.
+  - **JFrog Xray** can scan artifacts in indexed repositories. Xray is only available with
+    [commercial JFrog subscriptions](https://jfrog.com/xray/) (Pro X, Enterprise X or
+    Enterprise+). Xray scanning of this cache has not been tested, and objects are stored
+    under their hashes with no file extension, which may limit what it recognizes. An Xray
+    download block does not stop a clone from getting the object: the agent treats it as a
+    cache error and downloads from the Git server.
+- **Redirectable backends.** You can easily change what type of service your cache uses:
+  Artifactory, S3 (or an S3-compatible service) or a Kubernetes volume. It is a Git setting
+  in each clone, so the repository and its history do not change. A new, empty cache fills
+  itself as objects are requested.
+- **Safe fallback for downloads.** Every download is checked against its SHA-256 object ID.
+  If the cache is unreachable or holds a damaged object, the agent downloads from the Git
+  server instead.
 
-GitHub credentials come from Git's credential helpers (HTTPS) or your SSH key.
+## Supported Git providers and storage backends
 
-## Setup
+### Git providers
+
+The agent talks to the Git server through the Git LFS batch API with the `basic` transfer,
+over HTTPS or SSH (`git-lfs-authenticate`).
+
+| Provider                 | Status |
+|--------------------------|--------|
+| github.com               | Tested, over HTTPS and SSH |
+| GitHub Enterprise Server | **Not tested** |
+| Gitea                    | Not tested |
+| Forgejo                  | Not tested |
+| GitLab CE                | Not tested |
+
+The untested servers implement the same API, so they are expected to work, but treat that as
+unconfirmed until you have tried a clone, push and pull. Git LFS must be enabled on the
+server and the repository.
+
+### Storage backends
+
+| Backend       | Stores objects in | Accessed with | Credentials live in |
+|---------------|-------------------|---------------|---------------------|
+| `artifactory` | An Artifactory Generic repository | `jf` | `jf config add` |
+| `s3`          | An AWS S3 bucket, or an S3-compatible service | `aws` | AWS profile or environment |
+| `k8s`         | A PersistentVolumeClaim mounted in a helper pod | `kubectl exec` | kubeconfig |
+
+For S3-compatible services, the tests use [silo](examples/silo.yaml), a community fork of
+MinIO. Other services, including MinIO itself, may work but are not covered here.
+
+Every backend stores an object as `ab/cd/<sha256>`, under the configured prefix or path.
+
+## How it works
+
+### Overview
+
+`git-lfs` starts the agent and exchanges one JSON message per line with it. Because the agent
+is configured as the *standalone* transfer agent, `git-lfs` hands it the transfers directly
+instead of first asking the server where to move each object.
+
+```mermaid
+flowchart LR
+    subgraph machine["Developer machine or CI runner"]
+        git["git / git-lfs"] <-->|"JSON on stdin and stdout"| agent["git-lfs-cache-agent"]
+    end
+
+    agent <-->|"first choice"| cache
+    agent <-->|"cache miss and uploads"| server["Git server LFS API<br/>(github.com, ...)"]
+
+    subgraph cache["One storage backend per clone"]
+        direction TB
+        art["Artifactory<br/>via jf"]
+        s3["S3 or compatible<br/>via aws"]
+        k8s["Kubernetes volume<br/>via kubectl"]
+    end
+
+    git <-->|"commits and LFS pointers"| repo["Git repository on the server"]
+```
+
+### Download
+
+```mermaid
+sequenceDiagram
+    participant L as git-lfs
+    participant A as Agent
+    participant C as Cache
+    participant S as Git server
+
+    L->>A: download (oid, size)
+    A->>C: is the object there?
+    alt cache hit with correct SHA-256
+        C-->>A: object
+    else miss, cache error or damaged object
+        A->>S: batch request, then download
+        S-->>A: object
+        A->>A: verify SHA-256
+        A->>C: save a copy (a failure is only logged)
+    end
+    A-->>L: path to the verified file
+```
+
+### Upload
+
+```mermaid
+sequenceDiagram
+    participant L as git-lfs
+    participant A as Agent
+    participant S as Git server
+    participant C as Cache
+
+    L->>A: upload (oid, size, path)
+    A->>A: verify SHA-256 of the local file
+    opt uploadMode = both (default)
+        A->>S: batch request, then upload if the server needs it
+    end
+    A->>C: is the object there?
+    opt not in the cache
+        A->>C: store it
+    end
+    A-->>L: complete, or an error for this object
+```
+
+With `uploadMode = storage`, objects go to the cache only. github.com rejects such pushes
+(see [Known issues](#known-issues-and-caveats)).
+
+### Finding the Git server
+
+The agent finds the server's LFS endpoint as `git-lfs` does: `lfs.url`, `lfs.pushurl` (for
+uploads) or `remote.<name>.lfsurl` from Git config or `.lfsconfig`, else the remote's URL
+(HTTPS or SSH, including a custom SSH port). `lfsagent.upstreamUrl` overrides all of these.
+
+For HTTPS, credentials come from Git's `http.extraHeader` settings (as set by many CI
+checkout steps) or else Git's credential helpers. The agent also honors Git's
+`http.sslCAInfo`, `http.proxy` (`http://` proxies only) and the usual proxy environment
+variables. For SSH, it uses your SSH key.
+
+## Installation and configuration
+
+### Requirements
+
+- Python 3.11 or later (no third-party packages)
+- `git` and `git-lfs`
+- The CLI for your backend (`jf`, `aws` or `kubectl`), already logged in
+- Credentials that let you use the Git repository
+- A POSIX system. It has only been run on Linux.
+
+### Install
+
+Clone this repository to a permanent location. There is nothing to build.
+
+```sh
+git clone <this-repository-url> ~/git-lfs-cache-agent
+git lfs install
+```
+
+`setup-repo.sh` records the absolute path of the agent, so rerun it if you move the
+directory. The [example config files](#example-config-files) expect the agent on your `PATH`:
+
+```sh
+export PATH="$HOME/git-lfs-cache-agent:$PATH"
+```
+
+### Prepare a backend
+
+- **Artifactory:** create a Generic repository and run `jf config add <server-id>`.
+- **S3:** create a bucket and configure an AWS profile or environment credentials that can
+  read and write it.
+- **Kubernetes:** create the volume and helper pod, in an existing namespace:
+
+  ```sh
+  kubectl -n <namespace> apply -f k8s/lfs-storage.yaml
+  ```
+
+  This requests a 10 GiB volume and names the pod `lfs-storage`.
+
+### Configure a clone
 
 Run once per clone:
 
 ```sh
-./setup-repo.sh path/to/clone artifactory local lfs-github-generic-local
-./setup-repo.sh path/to/clone s3 my-bucket optional/prefix
-./setup-repo.sh path/to/clone k8s my-namespace optional-context optional-pod
+./setup-repo.sh <clone> artifactory <server-id> <repository>
+./setup-repo.sh <clone> s3 <bucket> [prefix]
+./setup-repo.sh <clone> k8s <namespace> [context] [pod]
 ```
 
-For a new clone, skip the automatic download first:
+For `k8s`, pass a context so that changing your current context cannot redirect the cache.
+
+For a new clone, skip the automatic download so that the first download uses the agent:
 
 ```sh
 GIT_LFS_SKIP_SMUDGE=1 git clone <url> repo
-./setup-repo.sh repo artifactory local lfs-github-generic-local
+~/git-lfs-cache-agent/setup-repo.sh repo artifactory <server-id> <repository>
 git -C repo lfs pull
 ```
 
-Optional settings (`git config lfsagent.<name>`): `s3.endpointUrl` (MinIO and other
-S3-compatible services), `s3.profile`, `s3.region`, `k8s.pod`, `k8s.path`,
-`upstreamUrl` (full LFS endpoint, for example `https://host/org/repo.git/info/lfs`; it
-overrides everything below).
+To switch backends later, run `setup-repo.sh` again with the new one.
 
-The agent finds the Git server's LFS endpoint as `git-lfs` does: `lfs.url`, `lfs.pushurl`
-or `remote.<name>.lfsurl` from Git config or `.lfsconfig`, else the remote's URL (HTTPS or
-SSH, including a custom SSH port). For HTTPS it honors Git's `http.sslCAInfo`, `http.proxy`
-(`http://` proxies only) and the usual proxy environment variables.
+### Example config files
 
-## GitHub Enterprise Server
-
-Nothing in the agent is specific to github.com, but **it has only been tested with
-github.com**. Git LFS must be enabled on the instance and the repository. A first check is a
-clone, push and pull with the agent set up. `tests/e2e.py` assumes github.com.
-
-For `k8s`, create the volume and helper pod first with `k8s/lfs-storage.yaml`.
-
-To undo the setup:
+Instead of `setup-repo.sh`, a clone can include one of the files in `examples/`. Copy it
+first and replace the server, bucket, namespace and profile values, which are specific to
+the test setup.
 
 ```sh
-git config --unset lfs.standalonetransferagent
+git config include.path /absolute/path/to/my-cache.gitconfig
 ```
 
-## Example configs
+| File | Backend |
+|------|---------|
+| [`artifactory.gitconfig`](examples/artifactory.gitconfig) | Artifactory |
+| [`s3.gitconfig`](examples/s3.gitconfig) | AWS S3 |
+| [`minio.gitconfig`](examples/minio.gitconfig) | S3-compatible server |
+| [`k8s.gitconfig`](examples/k8s.gitconfig) | Kubernetes, with [`k8s-lfs-cache.yaml`](examples/k8s-lfs-cache.yaml) |
 
-Instead of `setup-repo.sh`, a clone can include one of the files in `examples/`:
+### Settings
 
-```sh
-git config include.path /absolute/path/to/examples/artifactory.gitconfig
-```
+All are read with `git config lfsagent.<name>`.
 
-`s3.gitconfig`, `k8s.gitconfig` (with `k8s-lfs-cache.yaml`) and `artifactory.gitconfig`
-expect `git-lfs-cache-agent` on your `PATH`. To undo: `git config --unset include.path`.
+| Name | Required | Default | Meaning |
+|------|----------|---------|---------|
+| `backend` | yes | | `artifactory`, `s3` or `k8s` |
+| `uploadMode` | | `both` | `both` or `storage` |
+| `cacheOptional` | | `false` | When `true`, a push succeeds even if the cache cannot store the object. The failure is logged. Applies to `both` upload mode only |
+| `upstreamUrl` | | from the remote | Full LFS endpoint, such as `https://host/org/repo.git/info/lfs` |
+| `artifactory.server` | for Artifactory | | `jf` server ID |
+| `artifactory.repo` | for Artifactory | | Repository, optionally with a path |
+| `s3.bucket` | for S3 | | Bucket name |
+| `s3.prefix` | | none | Key prefix |
+| `s3.endpointUrl` | | AWS | Endpoint of an S3-compatible service |
+| `s3.profile` | | AWS CLI default | AWS CLI profile |
+| `s3.region` | | AWS CLI default | Region |
+| `k8s.namespace` | for Kubernetes | | Namespace of the storage pod |
+| `k8s.context` | | current context | kubectl context |
+| `k8s.pod` | | `lfs-storage` | Storage pod |
+| `k8s.path` | | `/data` | Directory in the pod |
 
-## Troubleshooting
+`setup-repo.sh` also sets `lfs.standalonetransferagent` and
+`lfs.customtransfer.cache-agent.path`, which tell `git-lfs` to use the agent.
 
-A broken cache does not stop downloads: they fall back to GitHub, and `git-lfs` does not
-show the agent's warnings. They are recorded in the clone, so check:
+### Troubleshooting
+
+A broken cache does not stop downloads: they fall back to the Git server. It does fail pushes,
+unless the cache is [optional](#settings). `git-lfs` does not show the agent's warnings. They are recorded in the clone, so check:
 
 ```sh
 cat "$(git rev-parse --git-dir)/lfs/cache-agent.log"
@@ -87,48 +286,162 @@ cat "$(git rev-parse --git-dir)/lfs/cache-agent.log"
 
 No file, or no new lines, means no problems were recorded.
 
-## Limitations
+### Uninstall
 
-- Caching happens only for clones that use the agent.
-- `storage` upload mode does not work with github.com: it rejects the push (`GH008`)
-  because it never received the file. Use it only for testing, or with a Git server that
-  does not check for LFS objects; there, clones without the agent cannot fetch new files.
-  GitHub Enterprise Server is untested, so assume it rejects these pushes too.
-- Progress is reported once per file.
-- File locking is not covered.
+For a clone configured with `setup-repo.sh`:
 
-## Tests
+```sh
+git config --unset lfs.standalonetransferagent
+```
+
+For a clone that includes a config file:
+
+```sh
+git config --unset include.path
+```
+
+## Testing
+
+### Unit tests
+
+These need no accounts or services: the cloud CLIs and the LFS server are stand-ins.
 
 ```sh
 python3 -m unittest discover -s tests
 ```
 
-`tests/e2e.py` tests all three backends against the real `lfs-example` repository. It pushes
-temporary branches, creates the Kubernetes namespace and pod if needed, and removes the
-branches and cached objects afterwards. Each run leaves small objects in GitHub LFS storage.
+### End-to-end tests
+
+`tests/e2e.py` runs against a real Git repository and real caches. **As shipped it points at
+the author's systems, so [adapt it](#adapting-the-tests-to-your-systems) before running it.**
+It pushes temporary `lfs-agent-test/*` branches, creates the Kubernetes namespace and pod if
+needed, and removes the branches and cached objects afterwards. Objects sent to the Git
+server's LFS storage stay there.
 
 ```sh
-python3 tests/e2e.py --all              # every suite and backend; one report
-python3 tests/e2e.py                    # push/pull tests only, then remove what was created
-python3 tests/e2e.py --keep             # leave the pushed files for inspection
-python3 tests/e2e.py --cleanup          # remove what earlier runs left behind
+python3 tests/e2e.py                      # push/pull tests, then remove what was created
+python3 tests/e2e.py --all                # every suite and backend, HTTPS and SSH
+python3 tests/e2e.py --keep               # leave the pushed files for inspection
+python3 tests/e2e.py --cleanup            # remove what earlier runs left behind
+python3 tests/e2e.py --backends s3 --suites transfer invalid
 ```
 
-Suites (`--suites`): `unit`, `transfer` (default), `large`, `invalid`, `expired`, `github`,
-`storage-mode`. `--ssh` runs `transfer` over SSH, and `--backends artifactory s3 k8s minio`
-chooses backends. `expired` takes about 17 minutes and creates, then removes, a service
-account, a role and a MinIO user. Each run writes a report, with links and commands for new
-files, to `e2e-results/`. See `python3 tests/e2e.py --help`.
+| Suite (`--suites`) | What it checks |
+|--------------------|----------------|
+| `unit` | The unit tests |
+| `transfer` (default) | Push, pull from the cache, pull from the server, cache-miss fallback |
+| `large` | 100 MB push and pull through each cache (`--large-mb`) |
+| `concurrent` | Simultaneous uploads of the same file |
+| `concurrent-download` | Simultaneous downloads of the same file, cached and not cached |
+| `same-clone` | Two pushes running at once from one clone |
+| `invalid` | Missing or wrong cache credentials |
+| `expired` | Expired cache credentials. Takes about 17 minutes, and creates then removes a service account, a role and a MinIO user |
+| `github` | Missing or rejected GitHub login |
+| `storage-mode` | `uploadMode=storage`, which github.com is expected to refuse |
 
-To test against a running MinIO or other S3-compatible server instead of AWS:
+`--backends` chooses from `artifactory`, `s3` and `k8s` (the default) plus `minio`. `--ssh`
+runs `transfer` over SSH. Each run writes a report to `e2e-results/`. See
+`python3 tests/e2e.py --help`.
+
+To test against a running S3-compatible server:
 
 ```sh
 export LFS_MINIO_ACCESS_KEY=... LFS_MINIO_SECRET_KEY=...
 python3 tests/e2e.py --backends minio --minio-endpoint http://127.0.0.1:9000
 ```
 
-The test creates the bucket (`lfs-cache` by default) if it is missing. The matching
-config is `examples/minio.gitconfig`.
+The test creates the bucket (`lfs-cache` by default, or `--minio-bucket`) if it is missing.
+[`examples/silo.yaml`](examples/silo.yaml) runs such a server in the test namespace; the
+comments at the top show how to create its login and reach it.
 
-`examples/silo.yaml` runs such a server in the test namespace, using silo, a community
-fork of MinIO. The comments at the top show how to create its login and reach it.
+### Adapting the tests to your systems
+
+**1. Use your own repository.** You need permission to push branches to it.
+
+```sh
+python3 tests/e2e.py --repo https://git.example.com/me/lfs-test.git --backends s3
+```
+
+The `invalid`, `expired` and `github` suites also read a file that must already be on the
+default branch. Set `FIXTURE` (its name) and `FIXTURE_OID` (its SHA-256) in
+`tests/e2e_checks.py` to an LFS file in your repository.
+
+**2. Point the backends at your caches.** The tests include `examples/<backend>.gitconfig`,
+so edit those files:
+
+| Backend | Change |
+|---------|--------|
+| `artifactory` | `server` and `repo` in `artifactory.gitconfig` |
+| `s3` | `bucket`, `region`, `profile` and `prefix` in `s3.gitconfig`. Alternatively to the profile, export `LFS_TRANSFER_AGENT_ACCOUNT_KEY` and `LFS_TRANSFER_AGENT_ACCOUNT_SECRET` |
+| `k8s` | `k8s.gitconfig` and `k8s-lfs-cache.yaml`; choose the cluster with `--context` |
+| `minio` | `--minio-endpoint` and `--minio-bucket` |
+
+**3. Update values written into the test code**, as far as the suites you run need them:
+
+| Value | Where | Used by |
+|-------|-------|---------|
+| Namespace `lfs-transfer-agent-test` | `NAMESPACE` and `prepare()` in `tests/e2e_common.py` | `k8s`, `expired` |
+| Pod `k8s-lfs-cache` | `prepare()` in `e2e_common.py`, `short_lived()` in `e2e_checks.py` | `k8s`, `expired` |
+| Artifactory server `local` at `http://127.0.0.1:8082` | `short_lived()` | `expired` |
+| Profile `lfs-transfer-agent`, region `us-east-2` | `short_lived()` | `expired` with `s3` |
+| Empty-cache locations such as `lfs-github-generic-local/e2e-empty` | `github_login()` in `e2e_checks.py` | `github` |
+
+**4. On a Git server other than github.com:**
+
+- Start with `--suites unit transfer large invalid`.
+- The SSH URL is derived automatically for github.com only. Elsewhere, pass the SSH URL as
+  `--repo` together with `--ssh`, and do not use `--all`.
+- The `github` suite assumes `github.com` and `api.github.com` (`bad_login()` and
+  `token_rejected()` in `e2e_checks.py`). It can use a revoked token from
+  `LFS_REVOKED_GITHUB_TOKEN`.
+- The `storage-mode` suite expects GitHub's `GH008` error.
+- Report links and branch cleanup instructions assume GitHub's web URLs in places.
+
+## Known issues and caveats
+
+**Testing coverage**
+
+- **GitHub Enterprise Server has not been tested.** Nor have Gitea, Forgejo or GitLab. Only
+  github.com has.
+- Not covered by the tests: credentials that expire partway through a transfer, large files
+  to or from GitHub, and transfers from several machines or users at once.
+- Windows and macOS have not been tested.
+
+**Behavior**
+
+- **By default, a broken cache fails pushes.** Downloads fall back to the Git server, but an
+  upload is reported as failed if the object cannot be stored in the cache, even if the server
+  already received it. To log the failure and let the push succeed instead, run
+  `git config lfsagent.cacheOptional true`. The object is then cached the next time a clone
+  using the agent downloads it.
+- `storage` upload mode does not work with github.com: it rejects the push (`GH008`) because
+  it never received the file. Use it only for testing, or with a Git server that does not
+  check for LFS objects; there, clones without the agent cannot fetch new files. Assume
+  untested servers reject these pushes too.
+- Only clones configured to use the agent benefit from, or fill, the cache.
+- Progress is reported once per file.
+- File locking is not handled by the agent.
+- The agent does not remove old objects. Manage retention and capacity in the backend.
+- Each cache operation starts a `jf`, `aws` or `kubectl` process, which adds overhead for
+  many small files.
+- The `k8s` backend depends on a single helper pod and the Kubernetes API server for all
+  data. It suits small teams or testing better than heavy traffic.
+
+**Security**
+
+- **Cache access bypasses the Git server's permissions.** Anyone who can read the cache can
+  read the objects in it. Restrict it at least as tightly as the repositories it serves.
+  An authentication proxy and cache could be added in front of the storage to enforce Git
+  permissions; this project does not include one. Because objects are stored by hash alone,
+  such a proxy would also need a way to know which repository a request is for.
+- SHA-256 verification detects altered objects on download, but anyone with write access can
+  delete them or fill the storage.
+
+**Connectivity and authentication**
+
+- Of Git's `http.*` settings, only `http.extraHeader`, `http.sslCAInfo` and `http.proxy` are
+  applied. Others, such as client certificates, are not.
+- `http.extraHeader` support is covered by unit tests, but has not been tried in a CI system.
+- HTTPS credentials must come from `http.extraHeader` or a Git credential helper; the agent
+  does not prompt.
+- Plain `http://` Git LFS endpoints are refused, except on localhost.

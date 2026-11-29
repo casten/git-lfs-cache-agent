@@ -9,12 +9,17 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 
+import e2e_common
 from e2e_common import (ADAPTER, EXPIRY_NAME, IDENTITY, KEYS, NAMESPACE, NOWHERE, Failed, attempt,
-                        check, configure, have_keys, redact, remote_ref, sh, silo, test_branch)
+                        check, configure, have_keys, in_directory, redact, remote_ref, sh, silo, test_branch)
+from lfs_agent import agent, github, storage, util
+from lfs_agent.agent import Config
 
 # A file already on the default branch of the test repository. It is only read.
 FIXTURE = "The Epic of Gilgamesh.pdf"
@@ -155,6 +160,292 @@ def invalid(record, work):
         sh("git", "config", "lfsagent.s3.profile", "", cwd=repo)
     refused(record, work, bad)
     refused_cache_only(record, repo, "seed.bin", oid, bad)
+
+
+# --- simultaneous uploads --------------------------------------------------------------------
+
+def at_once(repo, path, oid, mode, with_github):
+    """Two uploaders in this process, held back until both are ready to write.
+
+    This guarantees the overlap that two separate pushes only make likely.
+    Returns (errors, writes to the cache, writes to GitHub).
+    """
+    def work():
+        barrier = threading.Barrier(2)
+        errors, cache_writes, github_writes = [], [], []
+        send = github._open
+
+        def counting(url, method="GET", headers=None, data=None):
+            if method == "PUT":
+                github_writes.append(url)
+            return send(url, method, headers, data)
+
+        class Held:
+            def __init__(self):
+                self.store = storage.create(Config())
+
+            def exists(self, oid):
+                found = self.store.exists(oid)
+                barrier.wait(600)
+                return found
+
+            def put(self, oid, source):
+                cache_writes.append(oid)
+                self.store.put(oid, source)
+
+        class Upstream:
+            def __init__(self):
+                self.client = github.GitHubLFS("origin") if with_github else None
+
+            def upload(self, oid, size, source):
+                barrier.wait(600)
+                self.client.upload(oid, size, source)
+
+        def one(store, upstream):
+            try:
+                agent.upload(store, upstream, mode, oid, os.path.getsize(path), path)
+            except Exception as error:
+                barrier.abort()  # do not leave the other one waiting
+                errors.append(redact(f"{error}"))
+
+        threads = [threading.Thread(target=one, args=(Held(), Upstream())) for _ in range(2)]
+        github._open = counting
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            github._open = send
+        return errors, len(cache_writes), len(github_writes)
+
+    return in_directory(repo, work)
+
+
+def cached_digest(repo, oid, work):
+    path = os.path.join(work, "check-" + oid[:12])
+
+    def fetch():
+        storage.create(Config()).get(oid, path)
+        return digest(path)
+
+    return in_directory(repo, fetch)
+
+
+def new_file(record, path, size):
+    with open(path, "wb") as handle:
+        handle.write(os.urandom(size))
+    oid = digest(path)
+    record["oids"].append(oid)
+    record["cache_left"] = True
+    return oid
+
+
+def concurrent(record, work, with_github, size=20 << 20):
+    # 1. two real pushes, started together, of the same content from two repositories
+    repos = [local_repo(record, os.path.join(work, name)) for name in ("one", "two")]
+    oid = commit_file(record, repos[0], "same.bin", size)
+    shutil.copy(os.path.join(repos[0], "same.bin"), os.path.join(repos[1], "same.bin"))
+    sh("git", "lfs", "track", "same.bin", cwd=repos[1])
+    sh("git", "add", ".gitattributes", "same.bin", cwd=repos[1])
+    sh("git", *IDENTITY, "commit", "-q", "-m", "same.bin", cwd=repos[1])
+    pushes = [subprocess.Popen(["git", "push", "-q", "origin", "HEAD"], cwd=repo,
+                               env={**os.environ, "GIT_TRACE": "1"}, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+              for repo in repos]
+    outputs = [process.communicate(timeout=900)[1] for process in pushes]
+    check(record, all(p.returncode == 0 for p in pushes) and all(ADAPTER in o for o in outputs),
+          f"two clones pushing the same {size >> 20} MB file at once both succeed")
+    check(record, cached_digest(repos[0], oid, work) == oid, "the cached object is intact")
+
+    # 2. forced overlap: both find the cache empty, then both write
+    for number in range(1, 4):
+        path = os.path.join(work, f"forced{number}.bin")
+        oid = new_file(record, path, size)
+        errors, writes, _ = at_once(repos[0], path, oid, "storage", False)
+        record["notes"] += errors
+        check(record, not errors and writes == 2 and cached_digest(repos[0], oid, work) == oid,
+              f"round {number}: both write to the cache at once, no errors, object intact")
+
+    if not with_github:
+        return
+    # 3. the same, also uploading to GitHub; the object stays in GitHub's LFS storage
+    clone = os.path.join(work, "github")
+    sh("git", "clone", "-q", record["repo"], clone, env={"GIT_LFS_SKIP_SMUDGE": "1"})
+    setup(clone, record)
+    path = os.path.join(work, "github.bin")
+    oid = new_file(record, path, 1 << 20)
+    errors, writes, sent = at_once(clone, path, oid, "both", True)
+    record["notes"] += errors + [f"uploads sent to GitHub: {sent}"]
+    check(record, not errors and writes == 2 and sent == 2,
+          "both upload the same new 1 MB file to GitHub and the cache at once, no errors")
+    check(record, cached_digest(clone, oid, work) == oid, "the cached object is intact")
+    target = os.path.join(work, "from-github.bin")
+    in_directory(clone, lambda: github.GitHubLFS("origin").download(oid, 1 << 20, target))
+    check(record, digest(target) == oid, "the object on GitHub is intact")
+
+
+def start(repo, *command):
+    return subprocess.Popen(["git", *command], cwd=repo, env={**os.environ, "GIT_TRACE": "1"},
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True)
+
+
+def run_together(record, what, commands):
+    """Start (repository, git arguments...) at the same moment; both must succeed."""
+    processes = [start(*command) for command in commands]
+    outputs = [process.communicate(timeout=900)[1] for process in processes]
+    failed = [redact(o[-600:]) for p, o in zip(processes, outputs) if p.returncode != 0]
+    record["notes"] += failed
+    check(record, not failed and all(ADAPTER in o for o in outputs), what)
+
+
+def no_warnings(record, repos):
+    logs = [line for repo in repos for line in agent_log(repo).splitlines()]
+    record["notes"] += [redact(line)[:400] for line in logs]
+    check(record, not logs, "the agent logged no warnings")
+
+
+def pointer_size(repo, name):
+    with open(os.path.join(repo, name), encoding="utf-8") as handle:
+        return int(re.search(r"^size (\d+)$", handle.read(), re.M)[1])
+
+
+def download_at_once(repo, oid, size, work):
+    """Two downloaders held until both have found the cache empty.
+
+    Returns (errors and warnings, checksums of what each got, writes to the cache).
+    """
+    def run():
+        barrier = threading.Barrier(2)
+        errors, writes, results = [], [], []
+
+        class Held:
+            def __init__(self):
+                self.store = storage.create(Config())
+
+            def exists(self, oid):
+                found = self.store.exists(oid)
+                barrier.wait(600)
+                return found
+
+            def get(self, oid, destination):
+                self.store.get(oid, destination)
+
+            def put(self, oid, source):
+                writes.append(oid)
+                self.store.put(oid, source)
+
+        def one(number, store, upstream):
+            directory = os.path.join(work, f"download{number}")
+            os.makedirs(directory)
+            try:
+                results.append(digest(agent.download(store, upstream, oid, size, directory)))
+            except Exception as error:
+                barrier.abort()
+                errors.append(redact(f"{error}"))
+
+        threads = [threading.Thread(target=one, args=(n, Held(), github.GitHubLFS("origin")))
+                   for n in range(2)]
+        # a failure to cache is only logged, so collect the log
+        previous, util.log_file = util.log_file, os.path.join(work, "download.log")
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            if os.path.exists(util.log_file):
+                with open(util.log_file, encoding="utf-8") as handle:
+                    errors += [redact(line)[:400] for line in handle.read().splitlines()]
+        finally:
+            util.log_file = previous
+        return errors, results, len(writes)
+
+    return in_directory(repo, run)
+
+
+def concurrent_download(record, work, stamp, size=20 << 20):
+    # 1. the cache has the file: two clones pull it at once
+    seed = local_repo(record, os.path.join(work, "seed"))
+    oid = commit_file(record, seed, "same.bin", size)
+    check(record, push(seed).returncode == 0, "seeded the cache")
+    clones = []
+    for name in ("one", "two"):
+        directory = os.path.join(work, name)
+        sh("git", "clone", "-q", seed + ".git", directory, env={"GIT_LFS_SKIP_SMUDGE": "1"})
+        setup(directory, record)
+        sh("git", "config", "lfsagent.upstreamUrl", NOWHERE, cwd=directory)
+        clones.append(directory)
+    run_together(record, f"two clones pulling the same cached {size >> 20} MB file at once succeed",
+                 [(c, "lfs", "pull") for c in clones])
+    check(record, all(digest(os.path.join(c, "same.bin")) == oid for c in clones),
+          "both got the right content")
+    no_warnings(record, clones)
+
+    # 2. the cache does not have it: both fetch from GitHub and both save a copy. A cache
+    # location of its own keeps this from touching anything else.
+    key, value = {"artifactory": ("lfsagent.artifactory.repo",
+                                  f"lfs-github-generic-local/e2e-race-{stamp}"),
+                  "k8s": ("lfsagent.k8s.path", f"/data/e2e-race-{stamp}")}.get(
+                      record["backend"], ("lfsagent.s3.prefix", f"e2e-race-{stamp}"))
+    record["override"] = [key, value]  # also used when removing the cached copy
+    record["oids"].append(FIXTURE_OID)
+    seeded = record["oids"].pop(0)  # the seed object is at the usual location
+    try:
+        clones = []
+        for name in ("three", "four", "forced"):
+            directory = os.path.join(work, name)
+            sh("git", "clone", "-q", record["repo"], directory, env={"GIT_LFS_SKIP_SMUDGE": "1"})
+            setup(directory, record)
+            clones.append(directory)
+        forced = clones.pop()
+
+        def cached():
+            return in_directory(forced, lambda: storage.create(Config()).exists(FIXTURE_OID))
+
+        check(record, not cached(), "the test's cache location starts empty")
+        run_together(record, "two clones pulling an uncached file from GitHub at once succeed",
+                     [(c, "lfs", "pull", f"--include={FIXTURE}") for c in clones])
+        check(record, all(digest(os.path.join(c, FIXTURE)) == FIXTURE_OID for c in clones),
+              "both got the right content")
+        no_warnings(record, clones)
+        check(record, cached_digest(forced, FIXTURE_OID, work) == FIXTURE_OID,
+              "the copy saved in the cache is intact")
+
+        in_directory(forced, lambda: e2e_common.evict(storage.create(Config()), FIXTURE_OID))
+        errors, results, writes = download_at_once(forced, FIXTURE_OID,
+                                                   pointer_size(forced, FIXTURE), work)
+        record["notes"] += errors
+        check(record, not errors and results == [FIXTURE_OID] * 2 and writes == 2,
+              "forced: both miss, both download and both save at once, no errors or warnings")
+        check(record, cached_digest(forced, FIXTURE_OID, work) == FIXTURE_OID,
+              "the copy saved in the cache is intact")
+    finally:
+        # remove the seed object from its usual location; the rest is removed with the override
+        override = record.pop("override")
+        in_directory(seed, lambda: e2e_common.evict(storage.create(Config()), seeded))
+        record["override"] = override
+
+
+def same_clone(record, work, size=20 << 20):
+    """Two `git push` commands running at once from one clone."""
+    repo = local_repo(record, os.path.join(work, "repo"))
+    shared = commit_file(record, repo, "shared.bin", size)
+    base = sh("git", "rev-parse", "HEAD", cwd=repo).strip()
+    oids = [shared]
+    for branch in ("first", "second"):
+        sh("git", "checkout", "-q", "-b", branch, base, cwd=repo)
+        oids.append(commit_file(record, repo, f"{branch}.bin", size))
+    run_together(record, "two pushes from one clone, sharing a file, both succeed",
+                 [(repo, "push", "-q", "origin", branch) for branch in ("first", "second")])
+    refs = sh("git", "for-each-ref", "--format=%(refname:short)", cwd=repo + ".git").split()
+    check(record, {"first", "second"} <= set(refs), "both branches reached the remote")
+    check(record, all(cached_digest(repo, oid, work) == oid for oid in oids),
+          "all three cached objects are intact")
+    no_warnings(record, [repo])
+    temporary = os.path.join(repo, ".git", "lfs", "tmp")
+    left = [n for n in os.listdir(temporary) if n.startswith("agent-")] if os.path.isdir(temporary) else []
+    check(record, not left, "no agent temporary files are left behind")
 
 
 # --- expired credentials ---------------------------------------------------------------------
