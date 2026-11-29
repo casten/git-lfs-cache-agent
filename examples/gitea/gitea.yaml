@@ -1,0 +1,54 @@
+# A small Gitea with LFS turned on, for trying the agent. Applied by setup.sh.
+# For testing only: plain HTTP, reached through forward.py, SQLite, and nothing persists
+# once the pod is deleted. It holds no passwords; setup.sh creates the test login.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lfs-transfer-agent-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gitea
+  namespace: lfs-transfer-agent-test
+  labels:
+    app: lfs-agent-gitea
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: gitea
+      image: docker.gitea.com/gitea:28.4.0-rootless
+      env:
+        - {name: GITEA__database__DB_TYPE, value: sqlite3}
+        - {name: GITEA__security__INSTALL_LOCK, value: "true"}
+        - {name: GITEA__server__LFS_START_SERVER, value: "true"}
+        # Gitea builds LFS transfer links from this, so it must match forward.py.
+        - {name: GITEA__server__ROOT_URL, value: "http://127.0.0.1:3300/"}
+        - {name: GITEA__server__DISABLE_SSH, value: "true"}
+        - {name: GITEA__service__DISABLE_REGISTRATION, value: "true"}
+      ports:
+        - containerPort: 3000
+      readinessProbe:
+        httpGet:
+          path: /api/healthz
+          port: 3000
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - {name: data, mountPath: /var/lib/gitea}
+        - {name: config, mountPath: /etc/gitea}
+  volumes:
+    - name: data
+      emptyDir: {}
+    - name: config
+      emptyDir: {}

@@ -1,0 +1,8 @@
+# A clone of a repository on the test Gitea, caching in the Kubernetes pod. Enable with:
+#   git config include.path /absolute/path/to/examples/gitea/gitea.gitconfig
+#
+# The agent finds Gitea from the clone's remote; nothing here names the server. For your own
+# Gitea, use this file or any other backend's example unchanged.
+
+[include]
+	path = ../k8s.gitconfig

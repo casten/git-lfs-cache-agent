@@ -1,0 +1,79 @@
+# A single Artifactory OSS node with PostgreSQL, for trying the agent. Applied by setup.sh,
+# which first creates the Secret "artifactory-secrets" with random passwords and afterwards
+# replaces Artifactory's default admin password.
+# For testing only: plain HTTP, and everything is lost when the pod is deleted.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lfs-transfer-agent-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: artifactory
+  namespace: lfs-transfer-agent-test
+  labels:
+    app: lfs-agent-artifactory
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    fsGroup: 1030
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: postgres
+      image: postgres:17-alpine
+      # reachable only from inside this pod
+      args: [-c, listen_addresses=127.0.0.1]
+      env:
+        - {name: POSTGRES_USER, value: artifactory}
+        - {name: POSTGRES_DB, value: artifactory}
+        - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef: {name: artifactory-secrets, key: database-password}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - {name: database, mountPath: /var/lib/postgresql/data}
+    - name: artifactory
+      image: releases-docker.jfrog.io/jfrog/artifactory-oss:7.161.26
+      env:
+        - {name: JF_SHARED_DATABASE_TYPE, value: postgresql}
+        - {name: JF_SHARED_DATABASE_DRIVER, value: org.postgresql.Driver}
+        - {name: JF_SHARED_DATABASE_URL, value: "jdbc:postgresql://127.0.0.1:5432/artifactory"}
+        - {name: JF_SHARED_DATABASE_USERNAME, value: artifactory}
+        - name: JF_SHARED_DATABASE_PASSWORD
+          valueFrom:
+            secretKeyRef: {name: artifactory-secrets, key: database-password}
+      ports:
+        - containerPort: 8082
+      readinessProbe:
+        httpGet:
+          path: /artifactory/api/system/ping
+          port: 8082
+        periodSeconds: 5
+        failureThreshold: 6
+      resources:
+        requests: {memory: 2Gi, cpu: 500m}
+        limits: {memory: 6Gi}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1030
+        runAsGroup: 1030
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - {name: var, mountPath: /opt/jfrog/artifactory/var}
+  volumes:
+    - name: var
+      emptyDir: {}
+    - name: database
+      emptyDir: {}

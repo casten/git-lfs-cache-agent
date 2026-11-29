@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
@@ -34,7 +35,17 @@ class Failed(Exception):
     pass
 
 
+def named(text):
+    """The tests are worded for GitHub; --server-name rewords them for another server."""
+    return text.replace("GitHub", os.environ.get("LFS_E2E_SERVER") or "GitHub")
+
+
+def on_github_com(repo):
+    return "github.com" in (urllib.parse.urlsplit(repo).hostname or repo.split(":")[0])
+
+
 def check(record, condition, what):
+    what = named(what)
     record["checks"].append([what, bool(condition)])
     if not condition:
         raise Failed(what)
@@ -43,6 +54,7 @@ def check(record, condition, what):
 
 def redact(text):
     """Hide anything long or token-shaped before it is printed or saved."""
+    text = re.sub(r"(?i)\b(basic|bearer) [A-Za-z0-9+/=._-]{16,}", r"\1 <redacted>", text)
     return re.sub(r"gh[a-z]_[A-Za-z0-9]{20,}|[A-Za-z0-9+/_=.-]{100,}", "<redacted>", text)
 
 
@@ -79,6 +91,11 @@ def ssh_url(repo):
     return "git@github.com:" + repo[len(prefix):] if repo.startswith(prefix) else repo
 
 
+def web_branch_url(repo, branch):
+    tree = "tree" if on_github_com(repo) else "src/branch"
+    return f"{web_url(repo)}/{tree}/{branch}"
+
+
 def web_url(repo):
     return repo.replace("git@github.com:", "https://github.com/", 1).removesuffix(".git")
 
@@ -86,7 +103,10 @@ def web_url(repo):
 def configure(directory, record):
     """Point a repository at the record's backend, using the example config."""
     backend = record["backend"]
-    settings = [("include.path", os.path.join(ROOT, "examples", f"{backend}.gitconfig"))]
+    # LFS_E2E_<BACKEND>_CONFIG names a config to use instead of the example one
+    config = os.environ.get(f"LFS_E2E_{backend.upper()}_CONFIG") or os.path.join(
+        ROOT, "examples", f"{backend}.gitconfig")
+    settings = [("include.path", os.path.abspath(config))]
     if backend in KEYS and have_keys(backend):
         settings.append(("lfsagent.s3.profile", ""))  # keys come from the environment instead
     if backend == "minio":
@@ -190,9 +210,11 @@ def prepare(record):
         prepare_minio(record)
     if record["backend"] == "k8s":
         kubectl = ["kubectl", "--context", record["context"]]
-        sh(*kubectl, "apply", "-f", os.path.join(ROOT, "examples", "k8s-lfs-cache.yaml"))
-        sh(*kubectl, "-n", "lfs-transfer-agent-test", "wait", "--for=condition=Ready",
-           "pod/k8s-lfs-cache", "--timeout=240s")
+        sh(*kubectl, "apply", "-f", "-", input=json.dumps(
+            {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}))
+        sh(*kubectl, "-n", NAMESPACE, "apply", "-f", os.path.join(ROOT, "k8s", "lfs-storage.yaml"))
+        sh(*kubectl, "-n", NAMESPACE, "wait", "--for=condition=Ready", "pod/lfs-storage",
+           "--timeout=240s")
         check(record, True, "storage pod is ready")
 
 

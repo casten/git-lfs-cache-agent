@@ -1,8 +1,9 @@
 """The end-to-end checks beyond pushing and pulling: large files, bad credentials, and so on.
 
-All of these use a throwaway local Git remote, so nothing is written to GitHub, except the
-`storage-mode` check, which offers a test branch to GitHub and expects it to be refused.
+Most use a throwaway local Git remote. The ones that need GitHub write only test branches
+and the LFS objects they push; see the notes in e2e.py.
 """
+import base64
 import datetime
 import hashlib
 import json
@@ -13,17 +14,21 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import e2e_common
 from e2e_common import (ADAPTER, EXPIRY_NAME, IDENTITY, KEYS, NAMESPACE, NOWHERE, Failed, attempt,
-                        check, configure, have_keys, in_directory, redact, remote_ref, sh, silo, test_branch)
+                        check, configure, have_keys, in_directory, on_github_com, redact, remote_ref, sh, silo,
+                        test_branch)
 from lfs_agent import agent, github, storage, util
 from lfs_agent.agent import Config
 
-# A file already on the default branch of the test repository. It is only read.
-FIXTURE = "The Epic of Gilgamesh.pdf"
-FIXTURE_OID = "3f5567476f41919da91f9f0011bbd3c7d93ab19bd3119117e22c2227c3f9b176"
+# A file already on the default branch of the test repository. It is only read. For another
+# repository, name its file and SHA-256 in the environment.
+FIXTURE = os.environ.get("LFS_E2E_FIXTURE", "The Epic of Gilgamesh.pdf")
+FIXTURE_OID = os.environ.get("LFS_E2E_FIXTURE_OID",
+                             "3f5567476f41919da91f9f0011bbd3c7d93ab19bd3119117e22c2227c3f9b176")
 NO_FILE = "/nonexistent-lfs-e2e"
 REVOKED_VARIABLE = "LFS_REVOKED_GITHUB_TOKEN"
 
@@ -148,6 +153,23 @@ def seeded_repo(record, work):
 def invalid(record, work):
     repo, oid = seeded_repo(record, work)
     check(record, push(repo).returncode == 0, "with good credentials the push works")
+    bad = broken_cache(record, repo, work)
+    refused(record, work, bad)
+    refused_cache_only(record, repo, "seed.bin", oid, bad)
+
+
+def cache_location(record, repo, name):
+    """A setting that points this clone at a cache location of its own, called name."""
+    if record["backend"] == "artifactory":
+        configured = sh("git", "config", "lfsagent.artifactory.repo", cwd=repo).strip()
+        return "lfsagent.artifactory.repo", f"{configured}/{name}"
+    if record["backend"] == "k8s":
+        return "lfsagent.k8s.path", f"/data/{name}"
+    return "lfsagent.s3.prefix", name
+
+
+def broken_cache(record, repo, work):
+    """An environment in which this repository cannot use its cache."""
     backend = record["backend"]
     if backend == "artifactory":
         bad = {"JFROG_CLI_HOME_DIR": os.path.join(work, "empty-jf")}  # no server configured
@@ -158,8 +180,134 @@ def invalid(record, work):
                "AWS_SESSION_TOKEN": "", "AWS_CONFIG_FILE": NO_FILE,
                "AWS_SHARED_CREDENTIALS_FILE": NO_FILE}
         sh("git", "config", "lfsagent.s3.profile", "", cwd=repo)
-    refused(record, work, bad)
-    refused_cache_only(record, repo, "seed.bin", oid, bad)
+    return bad
+
+
+# --- optional cache and http.extraHeader -----------------------------------------------------
+
+def github_clone(record, directory):
+    sh("git", "clone", "-q", record["repo"], directory, env={"GIT_LFS_SKIP_SMUDGE": "1"})
+    setup(directory, record)
+    sh("git", "checkout", "-q", "-b", test_branch(record["branch"]), cwd=directory)
+    return directory
+
+
+def push_branch(record, repo, env=None):
+    return attempt("git", "push", "origin", f"HEAD:refs/heads/{test_branch(record['branch'])}",
+                   cwd=repo, env={"GIT_TRACE": "1", **(env or {})})
+
+
+def on_github(repo, oid, size):
+    return "download" in in_directory(
+        repo, lambda: github.GitHubLFS("origin")._batch("download", oid, size)[0])
+
+
+def has_object(repo, oid, size):
+    """on_github, for a server that reports a missing object as an error."""
+    try:
+        return on_github(repo, oid, size)
+    except util.AgentError:
+        return False
+
+
+def in_cache(repo, oid):
+    return in_directory(repo, lambda: storage.create(Config()).exists(oid))
+
+
+def branch_head(record):
+    return remote_ref(record["repo"], f"refs/heads/{test_branch(record['branch'])}")
+
+
+def optional_cache(record, work, save):
+    """lfsagent.cacheOptional: a push to GitHub survives a cache that cannot store."""
+    repo = github_clone(record, os.path.join(work, "clone"))
+    bad = broken_cache(record, repo, work)
+    oid = commit_file(record, repo, "optional.bin", 2000)
+    record["branch_left"] = True
+    save()
+    result = push_branch(record, repo, bad)
+    check(record, result.returncode != 0 and branch_head(record) is None,
+          "by default a broken cache fails the push and no branch is created")
+    check(record, not in_cache(repo, oid), "the cache does not have the object")
+
+    sh("git", "config", "lfsagent.cacheOptional", "true", cwd=repo)
+    result = push_branch(record, repo, bad)
+    check(record, result.returncode == 0 and ADAPTER in result.stderr,
+          "with cacheOptional=true the push succeeds through the agent")
+    check(record, branch_head(record) == sh("git", "rev-parse", "HEAD", cwd=repo).strip(),
+          "the branch is on GitHub")
+    check(record, on_github(repo, oid, 2000), "GitHub LFS has the object")
+    check(record, not in_cache(repo, oid), "the cache still does not have it")
+    warnings = [line for line in agent_log(repo).splitlines() if "could not cache" in line]
+    check(record, bool(warnings), "the failure to cache is written to the agent log")
+    record["notes"] += [redact(line)[:400] for line in warnings[:1]]
+
+    other = os.path.join(work, "other")
+    sh("git", "clone", "-q", "--branch", record["branch"], record["repo"], other,
+       env={"GIT_LFS_SKIP_SMUDGE": "1"})
+    setup(other, record)
+    pull(other, "optional.bin")
+    check(record, digest(os.path.join(other, "optional.bin")) == oid and in_cache(other, oid),
+          "a later clone with a working cache downloads the file and caches it")
+
+    only = local_repo(record, os.path.join(work, "only"))
+    sh("git", "config", "lfsagent.cacheOptional", "true", cwd=only)
+    bad = broken_cache(record, only, work)
+    commit_file(record, only, "only.bin", 2000)
+    result = push(only, env=bad)
+    check(record, result.returncode != 0 and remote_head(only) != sh(
+        "git", "rev-parse", "HEAD", cwd=only).strip(),
+          "in storage mode the push still fails despite cacheOptional=true")
+
+
+def config_environment(*settings):
+    """Git settings passed in the environment only, so that a token never reaches a file."""
+    env = {"GIT_CONFIG_COUNT": str(len(settings)), "GIT_TERMINAL_PROMPT": "0",
+           "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+    for index, (key, value) in enumerate(settings):
+        env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"] = key, value
+    return env
+
+
+def extra_header(record, work, save):
+    """http.extraHeader as the only GitHub login, as CI checkout steps set it up."""
+    address = urllib.parse.urlsplit(record["repo"])
+    filled = sh("git", "credential", "fill",
+                input=f"protocol={address.scheme}\nhost={address.netloc}\n\n",
+                env={"GIT_TERMINAL_PROMPT": "0"})
+    token = dict(line.split("=", 1) for line in filled.splitlines() if "=" in line)["password"]
+    encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    key = f"http.{address.scheme}://{address.netloc}/.extraheader"
+    no_helper = ("credential.helper", "")
+    good = config_environment(no_helper, (key, f"AUTHORIZATION: basic {encoded}"))
+    wrong = base64.b64encode(b"x-access-token:ghp_" + b"0" * 36).decode()
+    bad = config_environment(no_helper, (key, f"AUTHORIZATION: basic {wrong}"))
+    none = config_environment(no_helper)
+
+    repo = github_clone(record, os.path.join(work, "clone"))
+    oid = commit_file(record, repo, "header.bin", 2000)
+    record["branch_left"] = True
+    save()
+    for env, label in ((none, "with no login at all"), (bad, "with a wrong header")):
+        result = push_branch(record, repo, env)
+        check(record, result.returncode != 0 and branch_head(record) is None,
+              f"the push fails {label}")
+    result = push_branch(record, repo, good)
+    outputs = [result.stdout, result.stderr]
+    check(record, result.returncode == 0 and ADAPTER in result.stderr,
+          "the push succeeds through the agent with only http.extraHeader")
+    check(record, on_github(repo, oid, 2000), "GitHub LFS has the object")
+
+    in_directory(repo, lambda: e2e_common.evict(storage.create(Config()), oid))
+    shutil.rmtree(os.path.join(repo, ".git", "lfs", "objects"))
+    os.remove(os.path.join(repo, "header.bin"))
+    result = pull(repo, env=good)
+    outputs += [result.stdout, result.stderr, agent_log(repo)]
+    check(record, digest(os.path.join(repo, "header.bin")) == oid,
+          "the agent downloads from GitHub with only http.extraHeader")
+    check(record, in_cache(repo, oid), "and caches the object")
+    check(record, not any(secret in text for text in outputs for secret in (token, encoded)),
+          "the token appears in neither Git's trace output nor the agent log")
 
 
 # --- simultaneous uploads --------------------------------------------------------------------
@@ -384,10 +532,7 @@ def concurrent_download(record, work, stamp, size=20 << 20):
 
     # 2. the cache does not have it: both fetch from GitHub and both save a copy. A cache
     # location of its own keeps this from touching anything else.
-    key, value = {"artifactory": ("lfsagent.artifactory.repo",
-                                  f"lfs-github-generic-local/e2e-race-{stamp}"),
-                  "k8s": ("lfsagent.k8s.path", f"/data/e2e-race-{stamp}")}.get(
-                      record["backend"], ("lfsagent.s3.prefix", f"e2e-race-{stamp}"))
+    key, value = cache_location(record, clones[0], f"e2e-race-{stamp}")
     record["override"] = [key, value]  # also used when removing the cached copy
     record["oids"].append(FIXTURE_OID)
     seeded = record["oids"].pop(0)  # the seed object is at the usual location
@@ -499,7 +644,7 @@ def short_lived(record, work, save):
     sh(*kubectl, "apply", "-f", "-", input=json.dumps({"apiVersion": "v1", "kind": "List", "items": [
         {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta, "rules": [
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]},
-            {"apiGroups": [""], "resources": ["pods/exec"], "resourceNames": ["k8s-lfs-cache"],
+            {"apiGroups": [""], "resources": ["pods/exec"], "resourceNames": ["lfs-storage"],
              "verbs": ["get", "create"]}]},
         {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": meta,
          "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": EXPIRY_NAME},
@@ -545,9 +690,13 @@ def expiry_finish(record, work, state):
 
 # --- GitHub credentials ----------------------------------------------------------------------
 
-def token_rejected(token):
-    request = urllib.request.Request("https://api.github.com/user",
-                                     headers={"Authorization": f"Bearer {token}"})
+def token_rejected(repo, token):
+    if on_github_com(repo):
+        api, scheme = "https://api.github.com/user", "Bearer"
+    else:  # the Gitea API
+        address = urllib.parse.urlsplit(repo)
+        api, scheme = f"{address.scheme}://{address.netloc}/api/v1/user", "token"
+    request = urllib.request.Request(api, headers={"Authorization": f"{scheme} {token}"})
     try:
         with urllib.request.urlopen(request, timeout=30):
             return False
@@ -555,15 +704,17 @@ def token_rejected(token):
         return error.code == 401
 
 
-def bad_login(repo, token):
+def bad_login(repo, token, server):
     """In this clone only, replace the real credential helpers."""
     sh("git", "config", "--add", "credential.helper", "", cwd=repo)
     if token:  # the helper reads the token from the environment; it is never written down
         sh("git", "config", "--add", "credential.helper",
            '!f() { test "$1" = get && echo username=x && echo "password=$LFS_E2E_TOKEN"; }; f',
            cwd=repo)
-        filled = sh("git", "credential", "fill", cwd=repo, env={"LFS_E2E_TOKEN": token},
-                    input="protocol=https\nhost=github.com\n\n")
+        address = urllib.parse.urlsplit(server)
+        filled = sh("git", "credential", "fill", cwd=repo,
+                    env={"LFS_E2E_TOKEN": token, "GIT_CONFIG_COUNT": "0"},
+                    input=f"protocol={address.scheme}\nhost={address.netloc}\n\n")
         if f"password={token}\n" not in filled:
             raise Failed("could not override the GitHub login in the test clone")
 
@@ -571,19 +722,18 @@ def bad_login(repo, token):
 def github_login(record, work, token, label):
     """GitHub refuses the login: the cache still serves; anything needing GitHub fails."""
     if token:
-        check(record, token_rejected(token), f"GitHub itself rejects the {label}")
-    env = {"LFS_E2E_TOKEN": token or "", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+        check(record, token_rejected(record["repo"], token), f"GitHub itself rejects the {label}")
+    # no login settings from the environment either, only the ones bad_login adds
+    env = {"LFS_E2E_TOKEN": token or "", "GIT_ASKPASS": "", "SSH_ASKPASS": "",
+           "GIT_CONFIG_COUNT": "0", "GIT_TERMINAL_PROMPT": "0"}
     backend = record["backend"]
 
     miss = os.path.join(work, "miss")
     sh("git", "clone", "-q", record["repo"], miss, env={"GIT_LFS_SKIP_SMUDGE": "1"})
     setup(miss, record)
-    key, value = {"artifactory": ("lfsagent.artifactory.repo",
-                                  "lfs-github-generic-local/e2e-empty"),
-                  "k8s": ("lfsagent.k8s.path", "/data/e2e-empty")}.get(
-                      backend, ("lfsagent.s3.prefix", "e2e-empty"))
+    key, value = cache_location(record, miss, "e2e-empty")
     sh("git", "config", key, value, cwd=miss)  # a cache location that has nothing in it
-    bad_login(miss, token)
+    bad_login(miss, token, record["repo"])
     result = pull(miss, FIXTURE, env=env)
     status = re.search(r"HTTP (\d{3})", result.stdout + result.stderr)
     check(record, digest(os.path.join(miss, FIXTURE)) != FIXTURE_OID
@@ -595,7 +745,7 @@ def github_login(record, work, token, label):
     check(record, push(repo).returncode == 0, "seeded the cache")
     endpoint = record["repo"].removesuffix(".git") + ".git/info/lfs"
     sh("git", "config", "lfsagent.upstreamUrl", endpoint, cwd=repo)
-    bad_login(repo, token)
+    bad_login(repo, token, record["repo"])
     forget(repo, "seed.bin")
     pull(repo, env=env)
     check(record, digest(os.path.join(repo, "seed.bin")) == oid,
@@ -613,17 +763,31 @@ def github_login(record, work, token, label):
 
 
 def storage_mode(record, work, save):
-    """Known limitation: GitHub refuses refs whose LFS objects it does not have."""
+    """github.com refuses refs whose LFS objects it does not have; Gitea accepts them."""
     clone = os.path.join(work, "clone")
     sh("git", "clone", "-q", record["repo"], clone, env={"GIT_LFS_SKIP_SMUDGE": "1"})
     setup(clone, record)
     sh("git", "config", "lfsagent.uploadMode", "storage", cwd=clone)
     branch = test_branch(record["branch"])
     sh("git", "checkout", "-q", "-b", branch, cwd=clone)
-    commit_file(record, clone, "storage-mode.bin", 2000)
+    oid = commit_file(record, clone, "storage-mode.bin", 2000)
     record["branch_left"] = True
     save()
     result = attempt("git", "push", "origin", f"HEAD:refs/heads/{branch}", cwd=clone)
+    if not on_github_com(record["repo"]):
+        check(record, result.returncode == 0 and remote_ref(
+            record["repo"], f"refs/heads/{branch}") is not None,
+            "GitHub accepts a branch whose LFS object it was never sent")
+        check(record, in_cache(clone, oid), "the cache has the object")
+        check(record, not has_object(clone, oid, 2000), "GitHub does not have it")
+        other = os.path.join(work, "other")
+        sh("git", "clone", "-q", "--branch", branch, record["repo"], other,
+           env={"GIT_LFS_SKIP_SMUDGE": "1"})
+        setup(other, record)
+        pull(other, "storage-mode.bin")
+        check(record, digest(os.path.join(other, "storage-mode.bin")) == oid,
+              "another clone gets the file from the cache")
+        return
     check(record, result.returncode != 0 and "GH008" in result.stderr,
           "GitHub refuses the push with GH008 (unknown LFS object)")
     check(record, remote_ref(record["repo"], f"refs/heads/{branch}") is None,

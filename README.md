@@ -38,7 +38,7 @@ only when the cache does not have them. Git history, LFS pointer files and the e
   request to the Git server. This helps most where the same objects are fetched repeatedly,
   for example by CI runners and teams sharing large assets. Uploads still go to the Git
   server, as do the first download of an uncached object and all traffic from clones without
-  the agent. Only github.com has been tested so far
+  the agent. Only github.com and Gitea have been tested so far
   (see [support](#supported-git-providers-and-storage-backends)).
 - **Mirrors objects into Artifactory**, where your organization's access control, retention
   and auditing for that repository apply to them.
@@ -67,7 +67,7 @@ over HTTPS or SSH (`git-lfs-authenticate`).
 |--------------------------|--------|
 | github.com               | Tested, over HTTPS and SSH |
 | GitHub Enterprise Server | **Not tested** |
-| Gitea                    | Not tested |
+| Gitea                    | Tested with 28.4.0, over HTTP with the Kubernetes cache ([try it](examples/gitea/README.md)); also with [Artifactory](examples/artifactory/README.md) |
 | Forgejo                  | Not tested |
 | GitLab CE                | Not tested |
 
@@ -83,7 +83,7 @@ server and the repository.
 | `s3`          | An AWS S3 bucket, or an S3-compatible service | `aws` | AWS profile or environment |
 | `k8s`         | A PersistentVolumeClaim mounted in a helper pod | `kubectl exec` | kubeconfig |
 
-For S3-compatible services, the tests use [silo](examples/silo.yaml), a community fork of
+For S3-compatible services, the tests use silo, a community fork of
 MinIO. Other services, including MinIO itself, may work but are not covered here.
 
 Every backend stores an object as `ab/cd/<sha256>`, under the configured prefix or path.
@@ -248,7 +248,9 @@ git config include.path /absolute/path/to/my-cache.gitconfig
 | [`artifactory.gitconfig`](examples/artifactory.gitconfig) | Artifactory |
 | [`s3.gitconfig`](examples/s3.gitconfig) | AWS S3 |
 | [`minio.gitconfig`](examples/minio.gitconfig) | S3-compatible server |
-| [`k8s.gitconfig`](examples/k8s.gitconfig) | Kubernetes, with [`k8s-lfs-cache.yaml`](examples/k8s-lfs-cache.yaml) |
+| [`k8s.gitconfig`](examples/k8s.gitconfig) | Kubernetes, with [`lfs-storage.yaml`](k8s/lfs-storage.yaml) |
+| [`gitea/`](examples/gitea/README.md) | A complete trial setup: Gitea, a Kubernetes cache, scripts and tests. Needs only a cluster |
+| [`artifactory/`](examples/artifactory/README.md) | A complete trial setup: Artifactory OSS as the cache, with that Gitea. Needs a cluster and `jf` |
 
 ### Settings
 
@@ -312,6 +314,10 @@ python3 -m unittest discover -s tests
 
 ### End-to-end tests
 
+To try them without accounts of your own, [the Gitea](examples/gitea/README.md) and
+[Artifactory](examples/artifactory/README.md) examples deploy a throwaway server and cache to
+a Kubernetes cluster and run the tests there.
+
 `tests/e2e.py` runs against a real Git repository and real caches. **As shipped it points at
 the author's systems, so [adapt it](#adapting-the-tests-to-your-systems) before running it.**
 It pushes temporary `lfs-agent-test/*` branches, creates the Kubernetes namespace and pod if
@@ -334,10 +340,12 @@ python3 tests/e2e.py --backends s3 --suites transfer invalid
 | `concurrent` | Simultaneous uploads of the same file |
 | `concurrent-download` | Simultaneous downloads of the same file, cached and not cached |
 | `same-clone` | Two pushes running at once from one clone |
+| `optional-cache` | `cacheOptional` with a cache that cannot be used |
+| `extra-header` | `http.extraHeader` as the only GitHub login |
 | `invalid` | Missing or wrong cache credentials |
 | `expired` | Expired cache credentials. Takes about 17 minutes, and creates then removes a service account, a role and a MinIO user |
 | `github` | Missing or rejected GitHub login |
-| `storage-mode` | `uploadMode=storage`, which github.com is expected to refuse |
+| `storage-mode` | `uploadMode=storage`, which github.com is expected to refuse and other servers to accept |
 
 `--backends` chooses from `artifactory`, `s3` and `k8s` (the default) plus `minio`. `--ssh`
 runs `transfer` over SSH. Each run writes a report to `e2e-results/`. See
@@ -362,18 +370,19 @@ comments at the top show how to create its login and reach it.
 python3 tests/e2e.py --repo https://git.example.com/me/lfs-test.git --backends s3
 ```
 
-The `invalid`, `expired` and `github` suites also read a file that must already be on the
-default branch. Set `FIXTURE` (its name) and `FIXTURE_OID` (its SHA-256) in
-`tests/e2e_checks.py` to an LFS file in your repository.
+Several suites also read a file that must already be on the default branch. Set
+`LFS_E2E_FIXTURE` (its name) and `LFS_E2E_FIXTURE_OID` (its SHA-256) to an LFS file in your
+repository. Add `--server-name` to name a server other than GitHub in the output.
 
-**2. Point the backends at your caches.** The tests include `examples/<backend>.gitconfig`,
-so edit those files:
+**2. Point the backends at your caches.** The tests include `examples/<backend>.gitconfig`
+and apply `k8s/lfs-storage.yaml`, so edit those files. To use another config file without
+editing, name it in `LFS_E2E_<BACKEND>_CONFIG`, such as `LFS_E2E_ARTIFACTORY_CONFIG`.
 
 | Backend | Change |
 |---------|--------|
 | `artifactory` | `server` and `repo` in `artifactory.gitconfig` |
 | `s3` | `bucket`, `region`, `profile` and `prefix` in `s3.gitconfig`. Alternatively to the profile, export `LFS_TRANSFER_AGENT_ACCOUNT_KEY` and `LFS_TRANSFER_AGENT_ACCOUNT_SECRET` |
-| `k8s` | `k8s.gitconfig` and `k8s-lfs-cache.yaml`; choose the cluster with `--context` |
+| `k8s` | `k8s.gitconfig` and `k8s/lfs-storage.yaml`; choose the cluster with `--context` |
 | `minio` | `--minio-endpoint` and `--minio-bucket` |
 
 **3. Update values written into the test code**, as far as the suites you run need them:
@@ -381,28 +390,31 @@ so edit those files:
 | Value | Where | Used by |
 |-------|-------|---------|
 | Namespace `lfs-transfer-agent-test` | `NAMESPACE` and `prepare()` in `tests/e2e_common.py` | `k8s`, `expired` |
-| Pod `k8s-lfs-cache` | `prepare()` in `e2e_common.py`, `short_lived()` in `e2e_checks.py` | `k8s`, `expired` |
+| Pod `lfs-storage` | `prepare()` in `e2e_common.py`, `short_lived()` in `e2e_checks.py` | `k8s`, `expired` |
 | Artifactory server `local` at `http://127.0.0.1:8082` | `short_lived()` | `expired` |
 | Profile `lfs-transfer-agent`, region `us-east-2` | `short_lived()` | `expired` with `s3` |
-| Empty-cache locations such as `lfs-github-generic-local/e2e-empty` | `github_login()` in `e2e_checks.py` | `github` |
 
 **4. On a Git server other than github.com:**
 
+- Gitea has been tested; [the example](examples/gitea/test.sh) shows the options used.
 - Start with `--suites unit transfer large invalid`.
 - The SSH URL is derived automatically for github.com only. Elsewhere, pass the SSH URL as
   `--repo` together with `--ssh`, and do not use `--all`.
-- The `github` suite assumes `github.com` and `api.github.com` (`bad_login()` and
-  `token_rejected()` in `e2e_checks.py`). It can use a revoked token from
-  `LFS_REVOKED_GITHUB_TOKEN`.
-- The `storage-mode` suite expects GitHub's `GH008` error.
-- Report links and branch cleanup instructions assume GitHub's web URLs in places.
+- The `github` suite checks that a bad login is rejected using GitHub's or Gitea's API. On
+  github.com it can use a revoked token from `LFS_REVOKED_GITHUB_TOKEN`.
+- The `storage-mode` suite expects the `GH008` error on github.com and a successful push
+  elsewhere.
+- Report links assume GitHub's or Gitea's web URLs.
 
 ## Known issues and caveats
 
 **Testing coverage**
 
-- **GitHub Enterprise Server has not been tested.** Nor have Gitea, Forgejo or GitLab. Only
-  github.com has.
+- **GitHub Enterprise Server has not been tested.** Nor have Forgejo or GitLab.
+- Gitea has been tested only as in the [Gitea](examples/gitea/README.md) and
+  [Artifactory](examples/artifactory/README.md) examples: version 28.4.0 with SQLite, over
+  plain HTTP on one Kubernetes cluster, with the `k8s` and `artifactory` caches. HTTPS, SSH,
+  other databases and the other backends have not been tried with it.
 - Not covered by the tests: credentials that expire partway through a transfer, large files
   to or from GitHub, and transfers from several machines or users at once.
 - Windows and macOS have not been tested.
@@ -416,9 +428,11 @@ so edit those files:
   using the agent downloads it.
 - `storage` upload mode does not work with github.com: it rejects the push (`GH008`) because
   it never received the file. Use it only for testing, or with a Git server that does not
-  check for LFS objects; there, clones without the agent cannot fetch new files. Assume
-  untested servers reject these pushes too.
+  check for LFS objects, such as Gitea 28.4.0; there, clones without the agent cannot fetch
+  new files. Assume untested servers reject these pushes.
 - Only clones configured to use the agent benefit from, or fill, the cache.
+- Gitea 28.4.0 can answer HTTP 500 to one of two simultaneous uploads of the same new object.
+  The agent then asks again, and reports success if Gitea has the object.
 - Progress is reported once per file.
 - File locking is not handled by the agent.
 - The agent does not remove old objects. Manage retention and capacity in the backend.

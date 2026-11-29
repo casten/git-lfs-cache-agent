@@ -537,6 +537,7 @@ class SameClone(CommandBackends):
 
 class FakeLFS(BaseHTTPRequestHandler):
     objects = {}
+    fail_put = None  # "stored" or "lost": answer HTTP 500 to uploads
 
     def log_message(self, *args):
         pass
@@ -561,8 +562,10 @@ class FakeLFS(BaseHTTPRequestHandler):
         self.reply(json.dumps({"objects": [{**item, "actions": actions}]}).encode())
 
     def do_PUT(self):
-        self.objects[self.path.rsplit("/", 1)[1]] = self.rfile.read(int(self.headers["Content-Length"]))
-        self.reply(b"")
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.fail_put != "lost":
+            self.objects[self.path.rsplit("/", 1)[1]] = data
+        self.reply(b"", 500 if self.fail_put else 200)
 
     def do_GET(self):
         self.reply(self.objects[self.path.rsplit("/", 1)[1]])
@@ -583,6 +586,23 @@ class Upstream(Temp):
             target = os.path.join(self.dir, "out")
             client.download(OID, len(DATA), target)
         self.assertEqual(self.read(target), DATA)
+
+    def test_failed_upload_that_the_server_has_anyway_succeeds(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeLFS)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/lfs"
+        with mock.patch.object(github, "git_config", return_value=url), \
+                mock.patch.object(github.GitHubLFS, "_basic_auth", return_value={}):
+            client = github.GitHubLFS("origin")
+            with mock.patch.dict(FakeLFS.objects, clear=True), \
+                    mock.patch.object(FakeLFS, "fail_put", "lost"), \
+                    self.assertRaisesRegex(AgentError, "HTTP 500"):
+                client.upload(OID, len(DATA), self.source)
+            with mock.patch.dict(FakeLFS.objects, clear=True), \
+                    mock.patch.object(FakeLFS, "fail_put", "stored"):
+                client.upload(OID, len(DATA), self.source)
 
     def test_login_stays_on_its_host(self):
         auth = {"Authorization": "Basic x"}

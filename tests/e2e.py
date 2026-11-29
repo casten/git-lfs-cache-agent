@@ -10,12 +10,16 @@ Suites (choose with --suites; the default is transfer):
   concurrent-download
                 two downloads of the same file at once, cached and not cached
   same-clone    two pushes running at once from one clone
+  optional-cache
+                lfsagent.cacheOptional with a cache that cannot be used
+  extra-header  http.extraHeader as the only GitHub login
   invalid       missing or wrong cache credentials
   expired       short-lived cache credentials, after they run out (about 17 minutes). This
                 creates, then removes, a service account and role in the test namespace and
                 a MinIO user.
   github        a GitHub login that is missing, or a rejected token
-  storage-mode  uploadMode=storage against GitHub, which is expected to refuse the push
+  storage-mode  uploadMode=storage: github.com is expected to refuse the push, other
+                servers to accept it
 
     python3 tests/e2e.py --all                every suite and backend, HTTPS and SSH
     python3 tests/e2e.py                      transfer only, then remove what was created
@@ -47,11 +51,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import e2e_checks as checks  # noqa: E402
 from e2e_common import (BACKENDS, BRANCH_PREFIX, KEYS, OPTIONAL, REPO, RESULTS,  # noqa: E402
-                        ROOT, attempt, check, leftovers, redact, remote_ref, remove, save,
+                        ROOT, attempt, check, leftovers, named, on_github_com, redact, remote_ref,
+                        remove, save, web_branch_url,
                         scenario, sh, ssh_url, use_keys, web_url)
 
 SUITES = ("unit", "transfer", "large", "concurrent",
-          "concurrent-download", "same-clone", "invalid", "expired", "github", "storage-mode")
+          "concurrent-download", "same-clone", "optional-cache",
+          "extra-header", "invalid", "expired", "github", "storage-mode")
 DESCRIPTIONS = {
     "unit": "unit tests",
     "transfer": "push, cache pull, GitHub pull, cache-miss fallback",
@@ -59,14 +65,17 @@ DESCRIPTIONS = {
     "concurrent": "two uploads of the same file at once",
     "concurrent-download": "two downloads of the same file at once",
     "same-clone": "two pushes at once from one clone",
+    "optional-cache": "cacheOptional with a broken cache",
+    "extra-header": "http.extraHeader as the only GitHub login",
     "invalid": "missing or wrong cache credentials",
     "expired": "cache credentials after they expire",
     "github": "GitHub login missing or rejected",
-    "storage-mode": "storage-only upload against GitHub (refusal expected)",
+    "storage-mode": "storage-only upload against GitHub",
 }
 CANNOT_VALIDATE = ["a credential that expires partway through a transfer",
                    "large files to or from GitHub (they would stay in its LFS storage)",
-                   "transfers from several machines or users at once"]
+                   "transfers from several machines or users at once",
+                   "http.extraHeader inside a real CI system"]
 
 
 def inspect_commands(record):
@@ -162,7 +171,7 @@ def summarize(run):
             continue
         lines += [f"- Branch: `{r['branch']}`", f"- SHA-256: `{r['oid']}`"]
         if r["branch_left"]:
-            lines += [f"- On GitHub: [branch]({web}/tree/{r['branch']}), "
+            lines += [f"- On GitHub: [branch]({web_branch_url(r['repo'], r['branch'])}), "
                       f"[file]({web}/blob/{r['branch']}/{r['file']}), "
                       f"[commit]({web}/commit/{r['commit']})"]
         else:
@@ -194,10 +203,11 @@ def summarize(run):
     else:
         lines += ["Nothing to clean up: test branches, cached test objects and temporary "
                   "credentials were removed.", ""]
-    lines += ["Objects that the transfer and concurrent suites send to GitHub stay in its LFS "
+    lines += ["Objects that suites push to GitHub stay in its LFS "
               "storage; they cannot be deleted one by one. Test servers and pods are left "
               "running.", ""]
     text = "\n".join(lines)
+    text = named(text)
     path = os.path.join(RESULTS, f"{run['id']}.md")
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(text)
@@ -277,9 +287,19 @@ class Runner:
             os.makedirs(directory)
             self.step(record, lambda: function(record, directory))
 
+    def branch_suite(self, suite, backend, function):
+        """A check that pushes a test branch of its own, removed afterwards."""
+        record = self.record(suite, backend)
+        record["branch"] = f"{BRANCH_PREFIX}{suite}-{backend}-{self.stamp}"
+        directory = self.directory(record)
+        os.makedirs(directory)
+        self.step(record, lambda: function(record, directory, self.save))
+
     def github(self):
         backend = self.args.backends[0]
-        supplied = self.environment.get(checks.REVOKED_VARIABLE)
+        # a revoked GitHub token must not be sent to some other server
+        supplied = (self.environment.get(checks.REVOKED_VARIABLE)
+                    if on_github_com(self.args.repo) else None)
         cases = [("missing", None, "no login"),
                  ("rejected", supplied or "ghp_" + "0" * 36,
                   "supplied revoked token" if supplied else "made-up token")]
@@ -339,6 +359,11 @@ class Runner:
                     r, d, self.stamp))
             if "same-clone" in suites:
                 self.per_backend("same-clone", checks.same_clone)
+            if "optional-cache" in suites:
+                for backend in self.args.backends:
+                    self.branch_suite("optional-cache", backend, checks.optional_cache)
+            if "extra-header" in suites:  # independent of the cache: once
+                self.branch_suite("extra-header", self.args.backends[0], checks.extra_header)
             if "invalid" in suites:
                 self.per_backend("invalid", checks.invalid)
             if "github" in suites:
@@ -400,7 +425,11 @@ def main():
     parser.add_argument("--minio-bucket", default="lfs-cache")
     parser.add_argument("--repo", default=REPO)
     parser.add_argument("--context", help="kubectl context (default: the current one)")
+    parser.add_argument("--server-name", help="what to call the Git server of --repo in "
+                        "messages and the report, such as Gitea (default: GitHub)")
     args = parser.parse_args()
+    server = args.server_name or ("GitHub" if on_github_com(args.repo) else "the Git server")
+    os.environ["LFS_E2E_SERVER"] = server  # before the environment is saved for later suites
     args.transports = ["ssh"] if args.ssh else ["https"]
     if args.all:
         args.suites, args.backends = list(SUITES), BACKENDS + OPTIONAL

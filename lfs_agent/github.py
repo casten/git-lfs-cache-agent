@@ -236,15 +236,27 @@ class GitHubLFS:
         actions, base, auth = self._batch("upload", oid, size)
         if "upload" not in actions:
             return  # GitHub already has it
-        action = actions["upload"]
-        headers = {"Content-Type": "application/octet-stream",
-                   **action_headers(action, base, auth), "Content-Length": str(size)}
-        headers.pop("Transfer-Encoding", None)
-        with open(source, "rb") as handle:
-            _open(action["href"], "PUT", headers, handle).close()
-        if "verify" in actions:
-            verify = actions["verify"]
-            headers = {"Accept": MEDIA_TYPE, "Content-Type": MEDIA_TYPE,
-                       **action_headers(verify, base, auth)}
-            body = json.dumps({"oid": oid, "size": size}).encode()
-            _open(verify["href"], "POST", headers, body).close()
+        try:
+            action = actions["upload"]
+            headers = {"Content-Type": "application/octet-stream",
+                       **action_headers(action, base, auth), "Content-Length": str(size)}
+            headers.pop("Transfer-Encoding", None)
+            with open(source, "rb") as handle:
+                _open(action["href"], "PUT", headers, handle).close()
+            if "verify" in actions:
+                verify = actions["verify"]
+                headers = {"Accept": MEDIA_TYPE, "Content-Type": MEDIA_TYPE,
+                           **action_headers(verify, base, auth)}
+                body = json.dumps({"oid": oid, "size": size}).encode()
+                _open(verify["href"], "POST", headers, body).close()
+        except AgentError:
+            # When two clients upload one object at once, a server may fail one of them
+            # (Gitea answers HTTP 500) although it now has the object.
+            if not self._has(oid, size):
+                raise
+
+    def _has(self, oid, size):
+        try:
+            return "upload" not in self._batch("upload", oid, size)[0]
+        except AgentError:
+            return False
