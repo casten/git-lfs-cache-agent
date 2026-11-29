@@ -1,0 +1,46 @@
+# Namespace, volume and storage pod used by k8s.gitconfig:  kubectl apply -f k8s-lfs-cache.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lfs-transfer-agent-test
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: k8s-lfs-cache
+  namespace: lfs-transfer-agent-test
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: k8s-lfs-cache
+  namespace: lfs-transfer-agent-test
+  labels:
+    app: k8s-lfs-cache
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+  containers:
+    - name: storage
+      image: busybox:1.37
+      command: [sh, -c, "trap exit TERM; while true; do sleep 3600 & wait; done"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: k8s-lfs-cache

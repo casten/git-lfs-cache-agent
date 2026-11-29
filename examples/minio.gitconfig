@@ -1,0 +1,22 @@
+# MinIO (or another S3-compatible server) cache. It is the s3 backend with its own endpoint.
+#   git config include.path /absolute/path/to/examples/minio.gitconfig
+#
+# Keys do not belong in this file. Put them in an AWS CLI profile:
+#   aws configure --profile lfs-minio
+
+[lfs]
+	standalonetransferagent = storage-agent
+[lfs "customtransfer.storage-agent"]
+	# Must be on your PATH, or replace with the absolute path to the script.
+	path = git-lfs-storage-agent
+
+[lfsagent]
+	backend = s3
+	# both: push to GitHub and the cache. storage: cache only (github.com rejects it).
+	uploadMode = both
+[lfsagent "s3"]
+	endpointUrl = http://127.0.0.1:9000
+	bucket = lfs-cache
+	region = us-east-1
+	profile = lfs-minio
+	prefix = lfs

@@ -1,0 +1,75 @@
+# Test server for the "minio" option: silo, a community fork of MinIO (not affiliated with
+# MinIO, Inc.), pinned by digest (RELEASE.2026-11-12T00-00-00Z, amd64).
+#
+# It needs a Secret holding the root login, created once with random values:
+#   printf 'MINIO_ROOT_USER=lfs-%s\nMINIO_ROOT_PASSWORD=%s\n' \
+#       "$(openssl rand -hex 6)" "$(openssl rand -hex 24)" |
+#     kubectl -n lfs-transfer-agent-test create secret generic silo-root --from-env-file=/dev/stdin
+#   kubectl apply -f silo.yaml
+#   kubectl -n lfs-transfer-agent-test port-forward svc/silo 9000:9000
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: silo
+  namespace: lfs-transfer-agent-test
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: silo
+  namespace: lfs-transfer-agent-test
+  labels:
+    app: silo
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: silo
+      image: docker.io/pgsty/silo@sha256:6f48a60830eb101e19f955124914554d73c4a4721396d3d13d61634e1396eadf
+      args: [silo, server, /data]
+      env:
+        - name: HOME
+          value: /tmp
+      envFrom:
+        - secretRef:
+            name: silo-root
+      ports:
+        - containerPort: 9000
+      readinessProbe:
+        httpGet:
+          path: /minio/health/ready
+          port: 9000
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: silo
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: silo
+  namespace: lfs-transfer-agent-test
+spec:
+  selector:
+    app: silo
+  ports:
+    - port: 9000
+      targetPort: 9000

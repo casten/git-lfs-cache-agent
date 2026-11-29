@@ -1,0 +1,22 @@
+# S3 cache. Enable in a clone with:
+#   git config include.path /absolute/path/to/examples/s3.gitconfig
+#
+# Keys do not belong in this file. Put them in an AWS CLI profile once, for example:
+#   aws configure set aws_access_key_id "$LFS_TRANSFER_AGENT_ACCOUNT_KEY" --profile lfs-transfer-agent
+#   aws configure set aws_secret_access_key "$LFS_TRANSFER_AGENT_ACCOUNT_SECRET" --profile lfs-transfer-agent
+
+[lfs]
+	standalonetransferagent = storage-agent
+[lfs "customtransfer.storage-agent"]
+	# Must be on your PATH, or replace with the absolute path to the script.
+	path = git-lfs-storage-agent
+
+[lfsagent]
+	backend = s3
+	# both: push to GitHub and the cache. storage: cache only (github.com rejects it).
+	uploadMode = both
+[lfsagent "s3"]
+	bucket = bucket-lfs-transfer-agent-697964813020-us-east-2-an
+	region = us-east-2
+	profile = lfs-transfer-agent
+	prefix = lfs

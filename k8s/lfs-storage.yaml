@@ -1,0 +1,39 @@
+# Volume and helper pod for the k8s backend:  kubectl -n <namespace> apply -f lfs-storage.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lfs-storage
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lfs-storage
+  labels:
+    app: lfs-storage
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+  containers:
+    - name: storage
+      image: busybox:1.37
+      command: [sh, -c, "trap exit TERM; while true; do sleep 3600 & wait; done"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: lfs-storage

@@ -1,0 +1,22 @@
+# Kubernetes cache. Enable in a clone with:
+#   git config include.path /absolute/path/to/examples/k8s.gitconfig
+#
+# Create the namespace, volume and storage pod first:
+#   kubectl apply -f examples/k8s-lfs-cache.yaml
+
+[lfs]
+	standalonetransferagent = storage-agent
+[lfs "customtransfer.storage-agent"]
+	# Must be on your PATH, or replace with the absolute path to the script.
+	path = git-lfs-storage-agent
+
+[lfsagent]
+	backend = k8s
+	# both: push to GitHub and the cache. storage: cache only (github.com rejects it).
+	uploadMode = both
+[lfsagent "k8s"]
+	namespace = lfs-transfer-agent-test
+	pod = k8s-lfs-cache
+	path = /data
+	# Recommended, so a change of current context cannot redirect the cache:
+	# context = my-context

@@ -1,0 +1,18 @@
+# Artifactory cache. Enable in a clone with:
+#   git config include.path /absolute/path/to/examples/artifactory.gitconfig
+#
+# The server id refers to a JFrog CLI configuration ("jf config add"), which holds the token.
+
+[lfs]
+	standalonetransferagent = storage-agent
+[lfs "customtransfer.storage-agent"]
+	# Must be on your PATH, or replace with the absolute path to the script.
+	path = git-lfs-storage-agent
+
+[lfsagent]
+	backend = artifactory
+	# both: push to GitHub and the cache. storage: cache only (github.com rejects it).
+	uploadMode = both
+[lfsagent "artifactory"]
+	server = local
+	repo = lfs-github-generic-local
