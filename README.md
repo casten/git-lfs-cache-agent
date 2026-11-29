@@ -40,6 +40,10 @@ only when the cache does not have them. Git history, LFS pointer files and the e
   server, as do the first download of an uncached object and all traffic from clones without
   the agent. Only github.com and Gitea have been tested so far
   (see [support](#supported-git-providers-and-storage-backends)).
+- **Saves internet bandwidth and can speed up downloads.** With a cache on storage local to
+  your clients, objects served from it do not cross your internet connection, and where your
+  local network is faster than that connection, LFS downloads can finish sooner. The first
+  download of an uncached object still comes from the Git server, and uploads still go there.
 - **Mirrors objects into Artifactory**, where your organization's access control, retention
   and auditing for that repository apply to them.
   - **JFrog Xray** can scan artifacts in indexed repositories. Xray is only available with
@@ -249,6 +253,7 @@ git config include.path /absolute/path/to/my-cache.gitconfig
 | [`s3.gitconfig`](examples/s3.gitconfig) | AWS S3 |
 | [`minio.gitconfig`](examples/minio.gitconfig) | S3-compatible server |
 | [`k8s.gitconfig`](examples/k8s.gitconfig) | Kubernetes, with [`lfs-storage.yaml`](k8s/lfs-storage.yaml) |
+| [`github/`](examples/github/README.md) | A trial setup that creates a test repository on github.com, with a Kubernetes cache. Needs `gh` and a cluster |
 | [`gitea/`](examples/gitea/README.md) | A complete trial setup: Gitea, a Kubernetes cache, scripts and tests. Needs only a cluster |
 | [`artifactory/`](examples/artifactory/README.md) | A complete trial setup: Artifactory OSS as the cache, with that Gitea. Needs a cluster and `jf` |
 
@@ -314,7 +319,8 @@ python3 -m unittest discover -s tests
 
 ### End-to-end tests
 
-To try them without accounts of your own, [the Gitea](examples/gitea/README.md) and
+[The GitHub example](examples/github/README.md) runs them against a new test repository on
+github.com. To try them without accounts of your own, [the Gitea](examples/gitea/README.md) and
 [Artifactory](examples/artifactory/README.md) examples deploy a throwaway server and cache to
 a Kubernetes cluster and run the tests there.
 

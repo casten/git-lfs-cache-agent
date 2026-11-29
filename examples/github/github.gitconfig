@@ -1,0 +1,7 @@
+# A clone of a github.com repository, caching in the Kubernetes pod. Enable with:
+#   git config include.path /absolute/path/to/examples/github/github.gitconfig
+#
+# The agent finds GitHub from the clone's remote; nothing here names the server.
+
+[include]
+	path = ../k8s.gitconfig
