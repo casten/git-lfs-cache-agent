@@ -6,10 +6,10 @@
 #   aws configure set aws_secret_access_key "$LFS_TRANSFER_AGENT_ACCOUNT_SECRET" --profile lfs-transfer-agent
 
 [lfs]
-	standalonetransferagent = storage-agent
-[lfs "customtransfer.storage-agent"]
+	standalonetransferagent = cache-agent
+[lfs "customtransfer.cache-agent"]
 	# Must be on your PATH, or replace with the absolute path to the script.
-	path = git-lfs-storage-agent
+	path = git-lfs-cache-agent
 
 [lfsagent]
 	backend = s3

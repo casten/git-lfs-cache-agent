@@ -6,7 +6,7 @@
 set -eu
 usage() { sed -n '2,5p' "$0" >&2; exit 2; }
 [ $# -ge 3 ] || usage
-agent="$(cd "$(dirname "$0")" && pwd)/git-lfs-storage-agent"
+agent="$(cd "$(dirname "$0")" && pwd)/git-lfs-cache-agent"
 clone=$1 backend=$2
 shift 2
 set_() { git -C "$clone" config --local "$@"; }
@@ -22,6 +22,6 @@ case $backend in
     *) usage ;;
 esac
 set_ lfsagent.backend "$backend"
-set_ lfs.customtransfer.storage-agent.path "$agent"
-set_ lfs.standalonetransferagent storage-agent
+set_ lfs.customtransfer.cache-agent.path "$agent"
+set_ lfs.standalonetransferagent cache-agent
 echo "Configured $clone to use the $backend backend."

@@ -86,7 +86,7 @@ def remote_head(repo):
 
 
 def agent_log(repo):
-    path = os.path.join(repo, ".git", "lfs", "storage-agent.log")
+    path = os.path.join(repo, ".git", "lfs", "cache-agent.log")
     if not os.path.exists(path):
         return ""
     with open(path, encoding="utf-8") as handle:

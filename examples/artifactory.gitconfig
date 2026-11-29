@@ -4,10 +4,10 @@
 # The server id refers to a JFrog CLI configuration ("jf config add"), which holds the token.
 
 [lfs]
-	standalonetransferagent = storage-agent
-[lfs "customtransfer.storage-agent"]
+	standalonetransferagent = cache-agent
+[lfs "customtransfer.cache-agent"]
 	# Must be on your PATH, or replace with the absolute path to the script.
-	path = git-lfs-storage-agent
+	path = git-lfs-cache-agent
 
 [lfsagent]
 	backend = artifactory

@@ -5,10 +5,10 @@
 #   kubectl apply -f examples/k8s-lfs-cache.yaml
 
 [lfs]
-	standalonetransferagent = storage-agent
-[lfs "customtransfer.storage-agent"]
+	standalonetransferagent = cache-agent
+[lfs "customtransfer.cache-agent"]
 	# Must be on your PATH, or replace with the absolute path to the script.
-	path = git-lfs-storage-agent
+	path = git-lfs-cache-agent
 
 [lfsagent]
 	backend = k8s

@@ -18,7 +18,7 @@ def log(message):
     # stdout belongs to the git-lfs protocol. git-lfs shows our stderr only when tracing,
     # so warnings are also kept in a file.
     message = " ".join(str(message).split())
-    print(f"lfs-storage-agent: {message}", file=sys.stderr, flush=True)
+    print(f"lfs-cache-agent: {message}", file=sys.stderr, flush=True)
     if log_file:
         try:
             with open(log_file, "a", encoding="utf-8") as handle:

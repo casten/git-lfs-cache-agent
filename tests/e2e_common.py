@@ -23,7 +23,7 @@ OPTIONAL = ("minio",)
 KEYS = {"s3": ("LFS_TRANSFER_AGENT_ACCOUNT_KEY", "LFS_TRANSFER_AGENT_ACCOUNT_SECRET"),
         "minio": ("LFS_MINIO_ACCESS_KEY", "LFS_MINIO_SECRET_KEY")}
 NOWHERE = "http://127.0.0.1:9/no-github"
-ADAPTER = 'starting transfer adapter "storage-agent"'
+ADAPTER = 'starting transfer adapter "cache-agent"'
 IDENTITY = ["-c", "user.name=LFS agent test", "-c", "user.email=lfs-test@example.invalid",
             "-c", "commit.gpgsign=false"]
 EXPIRY_NAME = "lfs-expiry-test"  # service account, role and MinIO user made by the expiry checks

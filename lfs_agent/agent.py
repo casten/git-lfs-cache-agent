@@ -39,7 +39,7 @@ def start_log():
     directory = lfs_dir()
     if directory:
         os.makedirs(directory, exist_ok=True)
-        util.log_file = os.path.join(directory, "storage-agent.log")
+        util.log_file = os.path.join(directory, "cache-agent.log")
 
 
 def temp_dir():

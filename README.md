@@ -1,4 +1,4 @@
-# artifactory-gh-lfs-agent
+# git-lfs-cache-agent
 
 A `git-lfs` custom transfer agent that keeps LFS objects in your own storage, in front of
 GitHub's LFS storage.
@@ -74,7 +74,7 @@ git config include.path /absolute/path/to/examples/artifactory.gitconfig
 ```
 
 `s3.gitconfig`, `k8s.gitconfig` (with `k8s-lfs-cache.yaml`) and `artifactory.gitconfig`
-expect `git-lfs-storage-agent` on your `PATH`. To undo: `git config --unset include.path`.
+expect `git-lfs-cache-agent` on your `PATH`. To undo: `git config --unset include.path`.
 
 ## Troubleshooting
 
@@ -82,7 +82,7 @@ A broken cache does not stop downloads: they fall back to GitHub, and `git-lfs` 
 show the agent's warnings. They are recorded in the clone, so check:
 
 ```sh
-cat "$(git rev-parse --git-dir)/lfs/storage-agent.log"
+cat "$(git rev-parse --git-dir)/lfs/cache-agent.log"
 ```
 
 No file, or no new lines, means no problems were recorded.
