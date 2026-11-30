@@ -468,6 +468,10 @@ editing, name it in `LFS_E2E_<BACKEND>_CONFIG`, such as `LFS_E2E_ARTIFACTORY_CON
   does not prompt.
 - Plain `http://` Git LFS endpoints are refused, except on localhost.
 
+## License
+
+[MIT](LICENSE). The license does not cover the Git logo in the artwork under `docs/logo/`.
+
 <sub>The banner includes an adaptation of the [Git logo](https://git-scm.com/community/logos) by
 Jason Long, licensed [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). This project is
 not affiliated with or endorsed by the Git project or any storage vendor.</sub>
