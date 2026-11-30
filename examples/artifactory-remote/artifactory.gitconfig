@@ -1,0 +1,10 @@
+# A clone reading through the example's remote repository (see README.md here). Enable with:
+#   git config include.path /absolute/path/to/examples/artifactory-remote/artifactory.gitconfig
+# and set JFROG_CLI_HOME_DIR to the configuration that setup.sh made.
+
+[include]
+	path = ../artifactory.gitconfig
+[lfsagent "artifactory"]
+	server = lfs-example
+	repo = lfs-example-remote
+	mode = remote

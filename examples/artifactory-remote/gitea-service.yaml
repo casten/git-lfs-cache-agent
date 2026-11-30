@@ -1,0 +1,12 @@
+# A stable in-cluster name for the test Gitea, so that Artifactory can read from it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitea
+  namespace: lfs-transfer-agent-test
+spec:
+  selector:
+    app: lfs-agent-gitea
+  ports:
+    - port: 3000
+      targetPort: 3000

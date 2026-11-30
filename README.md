@@ -94,6 +94,12 @@ MinIO. Other services, including MinIO itself, may work but are not covered here
 
 Every backend stores an object as `ab/cd/<sha256>`, under the configured prefix or path.
 
+**Read-only Artifactory remote repository.** With `lfsagent.artifactory.mode = remote`, the
+repository is a Generic *remote* one that fetches objects from the Git server itself. The
+agent only reads from it, by `<sha256>` alone, and sends uploads to the Git server only.
+This needs a Git server that serves each object by a plain `GET`; only Gitea has been
+tested ([how it works, and an example](examples/artifactory-remote/README.md)).
+
 ## How it works
 
 ### Overview
@@ -206,7 +212,9 @@ export PATH="$HOME/git-lfs-cache-agent:$PATH"
 
 ### Prepare a backend
 
-- **Artifactory:** create a Generic repository and run `jf config add <server-id>`.
+- **Artifactory:** create a Generic repository and run `jf config add <server-id>`. For the
+  read-only mode, create a
+  [remote repository](examples/artifactory-remote/README.md#use-your-own-artifactory) instead.
 - **S3:** create a bucket and configure an AWS profile or environment credentials that can
   read and write it.
 - **Kubernetes:** create the volume and helper pod, in an existing namespace:
@@ -222,7 +230,7 @@ export PATH="$HOME/git-lfs-cache-agent:$PATH"
 Run once per clone:
 
 ```sh
-./setup-repo.sh <clone> artifactory <server-id> <repository>
+./setup-repo.sh <clone> artifactory <server-id> <repository> [local|remote]
 ./setup-repo.sh <clone> s3 <bucket> [prefix]
 ./setup-repo.sh <clone> k8s <namespace> [context] [pod]
 ```
@@ -258,6 +266,7 @@ git config include.path /absolute/path/to/my-cache.gitconfig
 | [`github/`](examples/github/README.md) | A trial setup that creates a test repository on github.com, with a Kubernetes cache. Needs `gh` and a cluster |
 | [`gitea/`](examples/gitea/README.md) | A complete trial setup: Gitea, a Kubernetes cache, scripts and tests. Needs only a cluster |
 | [`artifactory/`](examples/artifactory/README.md) | A complete trial setup: Artifactory OSS as the cache, with that Gitea. Needs a cluster and `jf` |
+| [`artifactory-remote/`](examples/artifactory-remote/README.md) | The same with a read-only remote repository, which fetches from Gitea itself |
 
 ### Settings
 
@@ -271,6 +280,7 @@ All are read with `git config lfsagent.<name>`.
 | `upstreamUrl` | | from the remote | Full LFS endpoint, such as `https://host/org/repo.git/info/lfs` |
 | `artifactory.server` | for Artifactory | | `jf` server ID |
 | `artifactory.repo` | for Artifactory | | Repository, optionally with a path |
+| `artifactory.mode` | | `local` | `local`: the agent stores objects. `remote`: read-only, from a [remote repository](examples/artifactory-remote/README.md). `uploadMode=storage` is then refused |
 | `s3.bucket` | for S3 | | Bucket name |
 | `s3.prefix` | | none | Key prefix |
 | `s3.endpointUrl` | | AWS | Endpoint of an S3-compatible service |

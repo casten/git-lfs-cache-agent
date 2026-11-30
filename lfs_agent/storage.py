@@ -1,13 +1,16 @@
-"""Storage backends. Each one can tell whether it has an object, fetch it and store it."""
+"""Storage backends. Each one can tell whether it has an object, fetch it and store it,
+except a read-only one, which can only be asked to fetch."""
 import json
 import os
 import shutil
 
-from .util import AgentError, failure, object_key, run
+from .util import AgentError, check_oid, failure, object_key, run
 
 
 class Artifactory:
     """A Generic repository, accessed through the JFrog CLI (which holds the token)."""
+
+    read_only = False
 
     def __init__(self, config):
         self.repo = config.require("artifactory.repo")
@@ -42,8 +45,33 @@ class Artifactory:
         self._jf("upload", source, self._path(oid), "--flat", "--fail-no-op")
 
 
+class ArtifactoryRemote(Artifactory):
+    """A Generic remote repository whose URL is the Git server's LFS object directory.
+
+    Artifactory fetches from the Git server what it does not have yet, so nothing is ever
+    stored from here. Objects are named by their id alone, as the Git server names them.
+    """
+
+    read_only = True
+
+    def get(self, oid, destination):
+        # Not "jf rt download": it searches first, and a remote repository only lists
+        # what it has already cached.
+        self._jf("curl", "-XGET", f"{self.repo}/{check_oid(oid)}", "-sS", "-f", "-L",
+                 "-o", destination)
+
+
+def artifactory(config):
+    mode = config.get("artifactory.mode", "local")
+    if mode not in ("local", "remote"):
+        raise AgentError("lfsagent.artifactory.mode must be 'local' or 'remote'")
+    return (ArtifactoryRemote if mode == "remote" else Artifactory)(config)
+
+
 class S3:
     """An S3 bucket, or an S3-compatible service, accessed through the AWS CLI."""
+
+    read_only = False
 
     def __init__(self, config):
         self.bucket = config.require("s3.bucket")
@@ -85,6 +113,8 @@ class S3:
 
 class Kubernetes:
     """A PersistentVolumeClaim mounted in a helper pod, accessed with kubectl exec."""
+
+    read_only = False
 
     def __init__(self, config):
         self.namespace = config.require("k8s.namespace")
@@ -131,7 +161,7 @@ class Kubernetes:
             raise failure(command, result)
 
 
-BACKENDS = {"artifactory": Artifactory, "s3": S3, "k8s": Kubernetes}
+BACKENDS = {"artifactory": artifactory, "s3": S3, "k8s": Kubernetes}
 
 
 def create(config):

@@ -50,6 +50,8 @@ class Settings:
 
 
 class Memory:
+    read_only = False
+
     def __init__(self):
         self.objects = {}
 
@@ -164,7 +166,83 @@ class Transfers(Temp):
         self.assertNotIn("error", replies[3])
 
 
+# A "jf" that serves "rt curl" from $FAKE_ROOT and refuses everything else.
+FAKE_JF = '''#!/bin/sh
+echo "$@" >>"$FAKE_ROOT/jf.log"
+[ "$1 $2 $3" = "rt curl -XGET" ] || exit 9
+file="$FAKE_ROOT/$4"
+shift 4
+[ -f "$file" ] || { echo "curl: (22) 404" >&2; exit 1; }
+while [ "$1" != -o ]; do shift; done
+cat "$file" >"$2"
+'''
+
+
+class RemoteRepository(Temp):
+    def setUp(self):
+        super().setUp()
+        self.write("jf", FAKE_JF.encode(), 0o755)
+        env = mock.patch.dict(os.environ, {"FAKE_ROOT": self.dir,
+                                           "PATH": f"{self.dir}:{os.environ['PATH']}"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = storage.create(Settings(backend="artifactory", artifactory_mode="remote",
+                                             artifactory_repo="remote",
+                                             artifactory_server="s"))
+        os.mkdir(os.path.join(self.dir, "remote"))
+
+    def commands(self):
+        path = os.path.join(self.dir, "jf.log")
+        return self.read(path).decode().splitlines() if os.path.exists(path) else []
+
+    def download(self, upstream):
+        return agent.download(self.store, upstream, OID, len(DATA), self.dir)
+
+    def test_an_object_is_read_by_its_id_alone(self):
+        self.write(f"remote/{OID}", DATA)
+        self.assertEqual(self.read(self.download(FakeUpstream())), DATA)
+        self.assertEqual(len(self.commands()), 1)
+        self.assertIn(f"rt curl -XGET remote/{OID} ", self.commands()[0])
+
+    def test_a_failed_or_damaged_read_uses_the_git_server_and_writes_nothing(self):
+        upstream = FakeUpstream()
+        upstream.objects[OID] = DATA
+        for content in (None, b"damaged"):
+            if content:
+                self.write(f"remote/{OID}", content)
+            with mock.patch.object(agent, "log") as log:
+                self.assertEqual(self.read(self.download(upstream)), DATA)
+            self.assertEqual(log.call_count, 1)
+        self.assertEqual([c.split()[1] for c in self.commands()], ["curl", "curl"])
+
+    def test_an_upload_goes_to_the_git_server_only(self):
+        upstream = FakeUpstream()
+        agent.upload(self.store, upstream, "both", OID, len(DATA), self.source)
+        self.assertEqual(upstream.objects, {OID: DATA})
+        self.assertEqual(self.commands(), [])
+
+    def test_settings_that_cannot_work_are_refused(self):
+        values = {"lfsagent.backend": "artifactory", "lfsagent.artifactory.repo": "r",
+                  "lfsagent.artifactory.server": "s"}
+        for extra, message in (
+                ({"lfsagent.artifactory.mode": "remote", "lfsagent.uploadMode": "storage"},
+                 "can be written to"),
+                ({"lfsagent.artifactory.mode": "virtual"}, "'local' or 'remote'")):
+            settings = {**values, **extra}
+            out = io.StringIO()
+            with mock.patch.object(agent.Config, "get",
+                                   lambda _, name, default=None:
+                                   settings.get(f"lfsagent.{name}", default)), \
+                    mock.patch.object(agent.Config, "flag", return_value=False), \
+                    mock.patch.object(agent, "start_log"), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                agent.serve([json.dumps({"event": "init"})], out)
+            self.assertIn(message, json.loads(out.getvalue())["error"]["message"])
+
+
 class Unreachable:
+    read_only = False
+
     def exists(self, oid):
         raise AgentError("cache unreachable")
 
@@ -306,6 +384,8 @@ def together(*functions):
 
 class BothMissing:
     """A store whose two users both look, and find nothing, before either one writes."""
+
+    read_only = False
 
     def __init__(self, store, barrier):
         self.store, self.barrier, self.puts = store, barrier, 0

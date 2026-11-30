@@ -64,7 +64,8 @@ def temp_dir():
 def download(store, upstream, oid, size, workdir):
     path = os.path.join(workdir, oid)
     try:
-        if store.exists(oid):
+        # A read-only cache is simply asked: it fetches what it lacks by itself.
+        if store.read_only or store.exists(oid):
             store.get(oid, path)
             verify(path, oid, "storage")
             return path
@@ -72,6 +73,8 @@ def download(store, upstream, oid, size, workdir):
         log(f"storage read failed, using GitHub: {error}")
     upstream.download(oid, size, path)
     verify(path, oid, "GitHub")
+    if store.read_only:
+        return path
     try:
         store.put(oid, path)
     except (AgentError, OSError) as error:
@@ -83,6 +86,8 @@ def upload(store, upstream, mode, oid, size, path, cache_optional=False):
     verify(path, oid, "the local repository")
     if mode == "both":
         upstream.upload(oid, size, path)
+    if store.read_only:
+        return
     try:
         if not store.exists(oid):
             store.put(oid, path)
@@ -111,6 +116,9 @@ def serve(lines, output):
                 mode = config.get("uploadMode", "both")
                 if mode not in ("both", "storage"):
                     raise AgentError("lfsagent.uploadMode must be 'both' or 'storage'")
+                if mode == "storage" and store.read_only:
+                    raise AgentError("lfsagent.uploadMode = storage needs a cache that "
+                                     "can be written to")
                 cache_optional = config.flag("cacheOptional")
                 upstream = GitHubLFS(message.get("remote") or "origin")
                 workdir = temp_dir()

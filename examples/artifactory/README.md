@@ -7,6 +7,9 @@ them. You need no GitHub, cloud or JFrog account, and no Artifactory license key
 **For testing only.** It is a single node (not a high-availability cluster), speaks plain
 HTTP, logs in as `admin`, and loses everything when its pod is deleted.
 
+Here the agent stores objects in Artifactory itself. To have Artifactory fetch them from the
+Git server instead, see the [read-only remote mode](../artifactory-remote/README.md).
+
 ## Requirements
 
 - Everything the [Gitea example requires](../gitea/README.md#requirements)
@@ -87,6 +90,38 @@ jf rt search 'example-repo-local/*' --server-id=lfs-example   # the cached objec
 
 `JFROG_CLI_HOME_DIR` must be set wherever this clone pushes or pulls. To use the web
 interface at <http://127.0.0.1:8182>, log in as `admin` with the password in the Secret.
+
+## Troubleshooting
+
+### The pod stays at 1/2 on Ubuntu 26.04
+
+Artifactory repeats `Cluster join: Retry`, and PostgreSQL logs `Permission denied` when it
+tries to signal its own processes. Check the host's kernel log:
+
+```sh
+sudo journalctl -k | grep 'apparmor="DENIED" operation="signal"'
+```
+
+Entries with `peer="cri-containerd.apparmor.d//&unconfined"` mean that you have hit
+[containerd issue 14485](https://github.com/containerd/containerd/issues/14485). It affects
+other containers on the host too, not only this example. It was seen here with k3s
+v1.37.2+k3s1 on kernel 7.0.0-44.
+
+The [fix](https://github.com/containerd/containerd/pull/14487) was merged in November 2026,
+but was in no containerd or k3s release when this was written. Upgrade if one has it by
+now. Until then, what worked here was loading a host copy of containerd's
+[default profile](https://github.com/containerd/containerd/blob/release/2.3/contrib/apparmor/template.go),
+filled in under the name `cri-containerd.apparmor.d`, that includes these two rules:
+
+```
+signal (send,receive) peer=cri-containerd.apparmor.d//&unconfined,
+ptrace (trace,tracedby,read,readby) peer=cri-containerd.apparmor.d//&unconfined,
+```
+
+Save it as `/etc/apparmor.d/cri-containerd.apparmor.d`, load it with
+`sudo apparmor_parser -r`, then delete the Artifactory pod and run `setup.sh` again.
+containerd leaves an already loaded profile alone, so **remove the file and reboot once
+your containerd has the fix**, or its later profile changes will not apply.
 
 ## Remove it
 

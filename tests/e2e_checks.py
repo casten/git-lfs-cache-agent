@@ -329,6 +329,8 @@ def at_once(repo, path, oid, mode, with_github):
             return send(url, method, headers, data)
 
         class Held:
+            read_only = False
+
             def __init__(self):
                 self.store = storage.create(Config())
 
@@ -469,6 +471,8 @@ def download_at_once(repo, oid, size, work):
         errors, writes, results = [], [], []
 
         class Held:
+            read_only = False
+
             def __init__(self):
                 self.store = storage.create(Config())
 
