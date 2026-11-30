@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320">
+<!-- Contains a redrawing of the Git icon, adapted from the Git Logo by Jason Long, CC BY 3.0. -->
+<rect width="1200" height="320" rx="20" fill="#eaf6f6"/><path d="M0 270 Q300 245 600 270 T1200 262 V300 Q1200 320 1180 320 H20 Q0 320 0 300Z" fill="#f3e2c0"/><text x="44" y="132" font-family="Arial, sans-serif" font-size="40" font-weight="bold" fill="#12343b">git-lfs-cache-agent</text><text x="46" y="180" font-family="Arial, sans-serif" font-size="26" font-weight="normal" fill="#0f6e72">Any storage will do</text><defs><clipPath id="inside"><path d="M0 0 H660 V178 H622 C662 178 662 278 622 278 V320 H0Z"/></clipPath></defs><path d="M622 178 C618 104 704 52 768 82 C836 118 842 224 778 266 C740 288 672 282 622 278Z" fill="#ffd9a0" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/>
+<path d="M800 140 C780 88 708 78 670 114 M814 190 C812 160 796 138 772 128" fill="none" stroke="#12343b" stroke-width="5" stroke-linecap="round"/>
+<g transform="translate(730 168)"><path d="M-34 -24 L-24 34 Q0 44 24 34 L34 -24Z" fill="#3f8f4f" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/>
+<ellipse cx="0" cy="-24" rx="34" ry="10" fill="#6bbf7a" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/></g>
+<text x="732" y="248" text-anchor="middle" font-family="Arial, sans-serif" font-size="29" font-weight="bold" fill="#12343b">S3</text>
+<ellipse cx="622" cy="228" rx="30" ry="50" fill="#8a5a3b" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/><g clip-path="url(#inside)"><g transform="translate(610 228)">
+<g fill="none" stroke="#ff7a59" stroke-width="13" stroke-linecap="round"><path d="M-30 12 Q-52 26 -54 50"/><path d="M4 12 Q-18 26 -20 50"/></g>
+<g stroke="#ff7a59" stroke-width="11" stroke-linecap="round"><path d="M-30 -30 L-44 -82"/><path d="M4 -34 L6 -90"/></g>
+<g fill="#fff" stroke="#12343b" stroke-width="5"><circle cx="-45" cy="-88" r="17"/><circle cx="6" cy="-96" r="17"/></g>
+<g fill="#12343b"><circle cx="-49" cy="-87" r="7"/><circle cx="2" cy="-95" r="7"/></g>
+<ellipse cx="0" cy="0" rx="66" ry="45" fill="#ff7a59" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/><path d="M-52 18 C-92 26 -108 -4 -92 -30 L-76 -10 L-68 -36 C-42 -22 -32 8 -52 18Z" fill="#ff7a59" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/>
+<g transform="translate(14 2) scale(0.56)">
+<rect x="-36" y="-36" width="72" height="72" rx="8" fill="#f05032" transform="rotate(45)"/>
+<g stroke="#fff" stroke-width="7" fill="none" stroke-linecap="round">
+<path d="M-18 -33 L0 -15 V22 M0 -15 L17 2"/></g>
+<g fill="#fff"><circle cx="0" cy="-15" r="8"/><circle cx="0" cy="22" r="8"/><circle cx="17" cy="2" r="8"/></g></g>
+<path d="M-48 8 Q-36 19 -24 9" fill="none" stroke="#12343b" stroke-width="4" stroke-linecap="round"/></g></g><path d="M622 178 C662 178 662 278 622 278 C678 284 678 172 622 178Z" fill="#ffd9a0" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/><g transform="translate(930 276) scale(0.95)">
+<path d="M-70 0 C-110 -80 -60 -168 10 -164 C90 -160 112 -60 78 0 Z" fill="#ffd9a0" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/>
+<path d="M48 -138 C14 -166 -50 -148 -66 -96 M72 -108 C62 -128 42 -138 22 -140" fill="none" stroke="#12343b" stroke-width="5" stroke-linecap="round"/>
+<ellipse cx="-62" cy="-36" rx="17" ry="29" fill="#8a5a3b" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/>
+<g transform="translate(18 -82)"><polygon points="0.0,-40.0 34.6,-20.0 34.6,20.0 0.0,40.0 -34.6,20.0 -34.6,-20.0" fill="#3b6fd4" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/><rect x="-8.5" y="-23" width="17" height="17" rx="3" fill="#fff"/><rect x="-21" y="2" width="17" height="17" rx="3" fill="#fff"/><rect x="4" y="2" width="17" height="17" rx="3" fill="#fff"/></g>
+<text x="18" y="-14" text-anchor="middle" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#12343b">K8s</text></g><g transform="translate(1110 270) scale(0.72)">
+<path d="M-70 0 C-110 -80 -60 -168 10 -164 C90 -160 112 -60 78 0 Z" fill="#ffd9a0" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/>
+<path d="M48 -138 C14 -166 -50 -148 -66 -96 M72 -108 C62 -128 42 -138 22 -140" fill="none" stroke="#12343b" stroke-width="5" stroke-linecap="round"/>
+<ellipse cx="-62" cy="-36" rx="17" ry="29" fill="#8a5a3b" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/>
+<g transform="translate(18 -82)"><rect x="-34" y="4" width="32" height="30" rx="3" fill="#8bbf3f" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/><path d="M-18 4 v11" stroke="#12343b" stroke-width="4"/><rect x="2" y="4" width="32" height="30" rx="3" fill="#8bbf3f" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/><path d="M18 4 v11" stroke="#12343b" stroke-width="4"/><rect x="-16" y="-28" width="32" height="30" rx="3" fill="#8bbf3f" stroke="#12343b" stroke-width="5" stroke-linejoin="round"/><path d="M0 -28 v11" stroke="#12343b" stroke-width="4"/></g>
+<text x="18" y="-14" text-anchor="middle" font-family="Arial, sans-serif" font-size="21" font-weight="bold" fill="#12343b">Artifactory</text></g>
+</svg>

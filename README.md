@@ -1,5 +1,7 @@
 # git-lfs-cache-agent
 
+![A hermit crab with an S3 shell, beside spare Kubernetes and Artifactory shells. Any storage will do.](docs/logo/banner.svg)
+
 A `git-lfs` custom transfer agent that keeps LFS objects in storage you control, in front of
 your Git server's LFS storage.
 
@@ -191,7 +193,7 @@ variables. For SSH, it uses your SSH key.
 Clone this repository to a permanent location. There is nothing to build.
 
 ```sh
-git clone <this-repository-url> ~/git-lfs-cache-agent
+git clone https://github.com/casten/git-lfs-cache-agent ~/git-lfs-cache-agent
 git lfs install
 ```
 
@@ -465,3 +467,7 @@ editing, name it in `LFS_E2E_<BACKEND>_CONFIG`, such as `LFS_E2E_ARTIFACTORY_CON
 - HTTPS credentials must come from `http.extraHeader` or a Git credential helper; the agent
   does not prompt.
 - Plain `http://` Git LFS endpoints are refused, except on localhost.
+
+<sub>The banner includes an adaptation of the [Git logo](https://git-scm.com/community/logos) by
+Jason Long, licensed [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). This project is
+not affiliated with or endorsed by the Git project or any storage vendor.</sub>
